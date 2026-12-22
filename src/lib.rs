@@ -125,12 +125,16 @@
 mod error;
 mod handler;
 mod runtime;
+mod source;
 mod writer;
 
 // Public exports
 pub use error::{DispatchResult, KoiError, Result};
 pub use handler::CommandHandler;
 pub use runtime::{Runtime, MiddlewareFn, CommandBuilder};
+pub use source::{
+    CallFrameInfo, EntryPoint, FileSourceResolver, SourceId, SourceResolver, SourceTarget,
+};
 pub use writer::{Writer, OptionsProxy};
 
 // Re-export macros
