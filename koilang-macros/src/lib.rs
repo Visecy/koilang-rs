@@ -7,11 +7,11 @@ use syn::{
 };
 
 /// The crate name to use for koilang types.
-/// When the macro is used within koilang-rs itself, we use `crate::`.
-/// Otherwise, we use `::koilang::`.
+/// When the macro is used within the `koilang` library crate itself (including unit tests),
+/// we use `crate::`. In integration tests and external crates, we use `::koilang::`.
 fn koilang_crate() -> proc_macro2::TokenStream {
-    let pkg_name = std::env::var("CARGO_PKG_NAME").unwrap_or_default();
-    if pkg_name == "koilang" {
+    let crate_name = std::env::var("CARGO_CRATE_NAME").unwrap_or_default();
+    if crate_name == "koilang" {
         quote!(crate)
     } else {
         quote!(::koilang)
