@@ -7,11 +7,11 @@ use syn::{
 };
 
 /// The crate name to use for koilang types.
-/// When the macro is used within koilang-rs itself, we use `crate::`.
-/// Otherwise, we use `::koilang::`.
+/// When the macro is used within the `koilang` library crate itself (including unit tests),
+/// we use `crate::`. In integration tests and external crates, we use `::koilang::`.
 fn koilang_crate() -> proc_macro2::TokenStream {
-    let pkg_name = std::env::var("CARGO_PKG_NAME").unwrap_or_default();
-    if pkg_name == "koilang" {
+    let crate_name = std::env::var("CARGO_CRATE_NAME").unwrap_or_default();
+    if crate_name == "koilang" {
         quote!(crate)
     } else {
         quote!(::koilang)
@@ -322,6 +322,45 @@ fn generate_arg_extraction(
     Ok(Some(extraction))
 }
 
+/// Return-type classification for a `#[command]` method.
+enum HandlerReturnKind {
+    Unit,
+    DispatchResult,
+    Result,
+}
+
+fn classify_return_type(output: &syn::ReturnType) -> syn::Result<HandlerReturnKind> {
+    match output {
+        syn::ReturnType::Default => Ok(HandlerReturnKind::Unit),
+        syn::ReturnType::Type(_, ty) => match &**ty {
+            Type::Tuple(tuple) if tuple.elems.is_empty() => Ok(HandlerReturnKind::Unit),
+            Type::Path(type_path) => {
+                let last = type_path
+                    .path
+                    .segments
+                    .last()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default();
+                match last.as_str() {
+                    "DispatchResult" => Ok(HandlerReturnKind::DispatchResult),
+                    "Result" => Ok(HandlerReturnKind::Result),
+                    other => Err(syn::Error::new_spanned(
+                        ty,
+                        format!(
+                            "unsupported #[command] return type '{}'; expected (), DispatchResult, or Result<()>",
+                            other
+                        ),
+                    )),
+                }
+            }
+            _ => Err(syn::Error::new_spanned(
+                ty,
+                "unsupported #[command] return type; expected (), DispatchResult, or Result<()>",
+            )),
+        },
+    }
+}
+
 /// Attribute macro for marking a function as a command.
 ///
 /// This macro is used to annotate methods that represent KoiLang commands.
@@ -430,11 +469,31 @@ pub fn command_handler(_attr: TokenStream, item: TokenStream) -> TokenStream {
             }
         }
 
+        let return_kind = match classify_return_type(&method.sig.output) {
+            Ok(kind) => kind,
+            Err(e) => return e.to_compile_error().into(),
+        };
+
+        let call_expr = match return_kind {
+            HandlerReturnKind::Unit => quote! {
+                self.#method_ident(#(#arg_expressions),*);
+                #koi::DispatchResult::Continue
+            },
+            HandlerReturnKind::DispatchResult => quote! {
+                self.#method_ident(#(#arg_expressions),*)
+            },
+            HandlerReturnKind::Result => quote! {
+                match self.#method_ident(#(#arg_expressions),*) {
+                    Ok(()) => #koi::DispatchResult::Continue,
+                    Err(e) => #koi::DispatchResult::Error(e.into()),
+                }
+            },
+        };
+
         let match_arm = quote! {
             #cmd_name_lit => {
                 #(#arg_extractions)*
-                self.#method_ident(#(#arg_expressions),*);
-                #koi::DispatchResult::Continue
+                #call_expr
             }
         };
 

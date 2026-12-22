@@ -125,12 +125,16 @@
 mod error;
 mod handler;
 mod runtime;
+mod source;
 mod writer;
 
 // Public exports
 pub use error::{DispatchResult, KoiError, Result};
 pub use handler::CommandHandler;
 pub use runtime::{Runtime, MiddlewareFn, CommandBuilder};
+pub use source::{
+    CallFrameInfo, EntryPoint, FileSourceResolver, SourceId, SourceResolver, SourceTarget,
+};
 pub use writer::{Writer, OptionsProxy};
 
 // Re-export macros
@@ -614,5 +618,55 @@ mod tests {
             assert!(err.to_string().contains("type mismatch"));
             assert!(err.to_string().contains("expected Float, got String"));
         }
+    }
+
+    struct MacroFlowEnv {
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl MacroFlowEnv {
+        fn new() -> (Self, Arc<Mutex<Vec<String>>>) {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            (Self { log: log.clone() }, log)
+        }
+    }
+
+    #[command_handler]
+    impl MacroFlowEnv {
+        #[command]
+        fn emit(&mut self, msg: String) {
+            self.log.lock().unwrap().push(msg);
+        }
+
+        #[command]
+        fn stop_here(&mut self, rt: &mut Runtime) -> DispatchResult {
+            rt.ret()
+        }
+
+        #[command]
+        fn ok_with_result(&mut self) -> Result<()> {
+            self.log.lock().unwrap().push("ok".to_string());
+            Ok(())
+        }
+
+        #[command]
+        fn fail_with_result(&mut self) -> Result<()> {
+            Err(KoiError::runtime("boom"))
+        }
+    }
+
+    #[test]
+    fn test_macro_dispatch_result_and_result_returns() {
+        let mut runtime = Runtime::new();
+        let (env, log) = MacroFlowEnv::new();
+        runtime.env_enter(Box::new(env));
+
+        runtime
+            .execute_str("#emit \"a\"\n#ok_with_result\n#stop_here\n#emit \"unreachable\"\n")
+            .unwrap();
+        assert_eq!(*log.lock().unwrap(), vec!["a", "ok"]);
+
+        let err = runtime.execute_str("#fail_with_result\n").unwrap_err();
+        assert!(err.to_string().contains("boom"));
     }
 }
