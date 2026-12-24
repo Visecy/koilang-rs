@@ -60,10 +60,7 @@ impl SourceTarget {
     }
 
     /// Wrap any `'static` [`TextInputSource`] with an explicit display name.
-    pub fn direct_named<S: TextInputSource + 'static>(
-        source: S,
-        name: impl Into<String>,
-    ) -> Self {
+    pub fn direct_named<S: TextInputSource + 'static>(source: S, name: impl Into<String>) -> Self {
         Self::Direct {
             source: Box::new(source),
             name: Some(name.into()),
@@ -153,8 +150,7 @@ impl FileSourceResolver {
                 Component::ParentDir => {
                     if !matches!(
                         out.components().next_back(),
-                        None
-                            | Some(Component::RootDir)
+                        None | Some(Component::RootDir)
                             | Some(Component::Prefix(_))
                             | Some(Component::ParentDir)
                     ) {

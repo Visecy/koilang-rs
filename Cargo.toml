@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-koicore = "0.2.2"
+koicore = "0.2.4"
 thiserror = "1.0"
 koilang-macros = { path = "koilang-macros" }
 

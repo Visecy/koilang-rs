@@ -6,20 +6,19 @@
 //!
 //! # Features
 //!
-//! - **Runtime**: Execute KoiLang scripts with environment stack management
-//! - **CommandHandler**: Trait-based command handling with static dispatch
-//! - **Macros**: Procedural macros for automatic CommandHandler implementation
-//! - **Middleware**: Chain of responsibility pattern for command interception
-//! - **Caching**: Command caching for advanced control flow (jumps, labels)
-//! - **Context**: Thread-local context for accessing current runtime/command
-//! - **Writer**: Programmatic KoiLang generation
+//! - **Runtime**: Execute KoiLang scripts across single or multiple files with environment stack management
+//! - **CommandHandler**: Trait-based command handling with static dispatch and full `CompositeValue` kwargs
+//! - **Macros**: Procedural macros for automatic `CommandHandler` implementation
+//! - **Middleware**: Onion-style middleware chain for command interception and transformation
+//! - **Caching**: Per-source command caching for jumps, labels, and cross-file navigation
+//! - **Writer**: Programmatic KoiLang generation with indentation and scoped formatting options
 //!
 //! # Examples
 //!
 //! ## Using Macros for Command Registration
 //!
 //! ```rust,ignore
-//! use koilang::{Runtime, command, command_handler, Result};
+//! use koilang::{Runtime, command, command_handler};
 //!
 //! struct MyEnv {
 //!     counter: i32,
@@ -51,8 +50,7 @@
 //! ## Manual CommandHandler Implementation
 //!
 //! ```rust
-//! use koilang::{Runtime, CommandHandler, DispatchResult, KoiError};
-//! use koicore::command::Value;
+//! use koilang::{CommandHandler, CompositeValue, DispatchResult, KoiError, Runtime, Value};
 //! use std::collections::HashMap;
 //!
 //! struct MyEnv;
@@ -62,12 +60,13 @@
 //!         &mut self,
 //!         name: &str,
 //!         args: &[Value],
-//!         _kwargs: &HashMap<String, Value>,
+//!         _kwargs: &HashMap<String, CompositeValue>,
 //!         _runtime: &mut Runtime,
 //!     ) -> DispatchResult {
 //!         match name {
 //!             "greet" => {
-//!                 let name = args.get(0)
+//!                 let name = args
+//!                     .first()
 //!                     .map(|v| match v {
 //!                         Value::String(s) => s.as_str(),
 //!                         _ => "World",
@@ -84,25 +83,6 @@
 //! let mut runtime = Runtime::new();
 //! runtime.env_enter(Box::new(MyEnv));
 //! runtime.execute_str(r#"#greet "Alice""#).unwrap();
-//! ```
-//!
-//! ## Programmatic Command Execution
-//!
-//! ```rust,ignore
-//! use koilang::Runtime;
-//!
-//! let mut runtime = Runtime::new();
-//! runtime.env_enter(Box::new(MyEnv));
-//!
-//! // Direct execution
-//! runtime.execute_command("greet", &["Alice".into()], &HashMap::new()).unwrap();
-//!
-//! // Builder pattern
-//! runtime.cmd("move")
-//!     .arg("left")
-//!     .kwarg("speed", 5)
-//!     .execute()
-//!     .unwrap();
 //! ```
 //!
 //! ## Programmatic Generation
@@ -123,33 +103,42 @@
 
 // Module declarations
 mod error;
+mod extract;
 mod handler;
 mod runtime;
 mod source;
 mod writer;
 
+/// Internal macro support module (not part of the stable public API).
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::extract::*;
+}
+
 // Public exports
-pub use error::{DispatchResult, KoiError, Result};
+pub use error::{DispatchResult, KoiError, ProbeStrategy, Result};
 pub use handler::CommandHandler;
-pub use runtime::{Runtime, MiddlewareFn, CommandBuilder};
+pub use runtime::{CommandBuilder, MiddlewareFn, Next, Runtime};
 pub use source::{
     CallFrameInfo, EntryPoint, FileSourceResolver, SourceId, SourceResolver, SourceTarget,
 };
-pub use writer::{Writer, OptionsProxy};
+pub use writer::{OptionsProxy, Writer};
 
 // Re-export macros
 pub use koilang_macros::{command, command_handler};
 
 // Re-export koicore types for convenience
-pub use koicore::command::{Command, Parameter, Value};
+pub use koicore::command::{Command, CompositeValue, Parameter, Value};
 pub use koicore::parser::{Parser, ParserConfig, TextInputSource};
-pub use koicore::writer::{WriterConfig, FormatterOptions};
+pub use koicore::writer::{FormatterOptions, ParamFormatSelector, WriterConfig};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
+
+    type SharedLog = Arc<Mutex<Vec<String>>>;
 
     struct TestEnv {
         commands: Vec<String>,
@@ -160,7 +149,7 @@ mod tests {
             &mut self,
             name: &str,
             _args: &[Value],
-            _kwargs: &HashMap<String, Value>,
+            _kwargs: &HashMap<String, CompositeValue>,
             _runtime: &mut Runtime,
         ) -> DispatchResult {
             self.commands.push(name.to_string());
@@ -174,27 +163,27 @@ mod tests {
         let env = Box::new(TestEnv { commands: vec![] });
         runtime.env_enter(env);
 
-        // Test execution
         runtime.execute_str(r#"#test_command"#).unwrap();
-
-        // Test execute_command
         let _ = runtime.execute_command("another_command", &[], &HashMap::new());
     }
 
-    // Test macro-generated CommandHandler
     struct MacroTestEnv {
-        commands: Arc<Mutex<Vec<String>>>,
+        commands: SharedLog,
         last_name: Arc<Mutex<String>>,
     }
 
     impl MacroTestEnv {
-        fn new() -> (Self, Arc<Mutex<Vec<String>>>, Arc<Mutex<String>>) {
+        fn new() -> (Self, SharedLog, Arc<Mutex<String>>) {
             let commands = Arc::new(Mutex::new(Vec::new()));
             let last_name = Arc::new(Mutex::new(String::new()));
-            (Self { 
-                commands: commands.clone(), 
-                last_name: last_name.clone() 
-            }, commands, last_name)
+            (
+                Self {
+                    commands: commands.clone(),
+                    last_name: last_name.clone(),
+                },
+                commands,
+                last_name,
+            )
         }
     }
 
@@ -202,7 +191,10 @@ mod tests {
     impl MacroTestEnv {
         #[command]
         fn greet(&mut self, name: String) {
-            self.commands.lock().unwrap().push(format!("greet: {}", name));
+            self.commands
+                .lock()
+                .unwrap()
+                .push(format!("greet: {}", name));
             *self.last_name.lock().unwrap() = name;
         }
 
@@ -223,12 +215,18 @@ mod tests {
 
         #[command(name = "@text")]
         fn on_text(&mut self, content: String) {
-            self.commands.lock().unwrap().push(format!("text: {}", content));
+            self.commands
+                .lock()
+                .unwrap()
+                .push(format!("text: {}", content));
         }
 
         #[command(name = "@annotation")]
         fn on_annotation(&mut self, ann: String) {
-            self.commands.lock().unwrap().push(format!("annotation: {}", ann));
+            self.commands
+                .lock()
+                .unwrap()
+                .push(format!("annotation: {}", ann));
         }
     }
 
@@ -238,8 +236,11 @@ mod tests {
         let (env, commands, last_name) = MacroTestEnv::new();
         runtime.env_enter(Box::new(env));
 
-        assert!(matches!(runtime.execute_command("greet", &["Alice".into()], &HashMap::new()), DispatchResult::Continue));
-        
+        assert!(matches!(
+            runtime.execute_command("greet", &["Alice".into()], &HashMap::new()),
+            DispatchResult::Continue
+        ));
+
         let cmds = commands.lock().unwrap();
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0], "greet: Alice");
@@ -252,8 +253,11 @@ mod tests {
         let (env, commands, _) = MacroTestEnv::new();
         runtime.env_enter(Box::new(env));
 
-        assert!(matches!(runtime.execute_command("say_hello", &[], &HashMap::new()), DispatchResult::Continue));
-        
+        assert!(matches!(
+            runtime.execute_command("say_hello", &[], &HashMap::new()),
+            DispatchResult::Continue
+        ));
+
         let cmds = commands.lock().unwrap();
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0], "hello");
@@ -265,7 +269,6 @@ mod tests {
         let (env, commands, _) = MacroTestEnv::new();
         runtime.env_enter(Box::new(env));
 
-        // Execute a script to trigger lifecycle hooks
         runtime.execute_str(r#"#greet "Test""#).unwrap();
 
         let cmds = commands.lock().unwrap();
@@ -279,8 +282,11 @@ mod tests {
         let (env, commands, _) = MacroTestEnv::new();
         runtime.env_enter(Box::new(env));
 
-        assert!(matches!(runtime.execute_command("@text", &["Hello World".into()], &HashMap::new()), DispatchResult::Continue));
-        
+        assert!(matches!(
+            runtime.execute_command("@text", &["Hello World".into()], &HashMap::new()),
+            DispatchResult::Continue
+        ));
+
         let cmds = commands.lock().unwrap();
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0], "text: Hello World");
@@ -292,61 +298,74 @@ mod tests {
         let (env, commands, _) = MacroTestEnv::new();
         runtime.env_enter(Box::new(env));
 
-        assert!(matches!(runtime.execute_command("@annotation", &["note".into()], &HashMap::new()), DispatchResult::Continue));
-        
+        assert!(matches!(
+            runtime.execute_command("@annotation", &["note".into()], &HashMap::new()),
+            DispatchResult::Continue
+        ));
+
         let cmds = commands.lock().unwrap();
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0], "annotation: note");
     }
 
-    // Test Runtime injection in handlers
     struct RuntimeInjectionTestEnv {
-        commands: Arc<Mutex<Vec<String>>>,
+        commands: SharedLog,
         runtime_accessed: Arc<Mutex<bool>>,
     }
 
     impl RuntimeInjectionTestEnv {
-        fn new() -> (Self, Arc<Mutex<Vec<String>>>, Arc<Mutex<bool>>) {
+        fn new() -> (Self, SharedLog, Arc<Mutex<bool>>) {
             let commands = Arc::new(Mutex::new(Vec::new()));
             let runtime_accessed = Arc::new(Mutex::new(false));
-            (Self { 
-                commands: commands.clone(), 
-                runtime_accessed: runtime_accessed.clone(),
-            }, commands, runtime_accessed)
+            (
+                Self {
+                    commands: commands.clone(),
+                    runtime_accessed: runtime_accessed.clone(),
+                },
+                commands,
+                runtime_accessed,
+            )
         }
     }
 
     #[command_handler]
     impl RuntimeInjectionTestEnv {
-        // Handler with only Runtime parameter
         #[command(name = "with_runtime")]
         fn with_runtime(&mut self, runtime: &mut Runtime) {
-            // Access runtime to verify injection works
             let _ = runtime.is_cache_enabled();
             *self.runtime_accessed.lock().unwrap() = true;
-            self.commands.lock().unwrap().push("with_runtime".to_string());
+            self.commands
+                .lock()
+                .unwrap()
+                .push("with_runtime".to_string());
         }
 
-        // Handler with Runtime and arguments
         #[command(name = "runtime_and_args")]
         fn runtime_and_args(&mut self, runtime: &mut Runtime, name: String, count: i32) {
             let _ = runtime.is_cache_enabled();
             *self.runtime_accessed.lock().unwrap() = true;
-            self.commands.lock().unwrap().push(format!("runtime_and_args: {} {}", name, count));
+            self.commands
+                .lock()
+                .unwrap()
+                .push(format!("runtime_and_args: {} {}", name, count));
         }
 
-        // Handler without Runtime (backward compatibility)
         #[command(name = "without_runtime")]
         fn without_runtime(&mut self, name: String) {
-            self.commands.lock().unwrap().push(format!("without_runtime: {}", name));
+            self.commands
+                .lock()
+                .unwrap()
+                .push(format!("without_runtime: {}", name));
         }
 
-        // Handler with Runtime at different position (first after self)
         #[command(name = "runtime_first")]
         fn runtime_first(&mut self, runtime: &mut Runtime, arg1: String) {
             let _ = runtime.is_cache_enabled();
             *self.runtime_accessed.lock().unwrap() = true;
-            self.commands.lock().unwrap().push(format!("runtime_first: {}", arg1));
+            self.commands
+                .lock()
+                .unwrap()
+                .push(format!("runtime_first: {}", arg1));
         }
     }
 
@@ -356,8 +375,11 @@ mod tests {
         let (env, commands, accessed) = RuntimeInjectionTestEnv::new();
         runtime.env_enter(Box::new(env));
 
-        assert!(matches!(runtime.execute_command("with_runtime", &[], &HashMap::new()), DispatchResult::Continue));
-        
+        assert!(matches!(
+            runtime.execute_command("with_runtime", &[], &HashMap::new()),
+            DispatchResult::Continue
+        ));
+
         let cmds = commands.lock().unwrap();
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0], "with_runtime");
@@ -370,8 +392,15 @@ mod tests {
         let (env, commands, accessed) = RuntimeInjectionTestEnv::new();
         runtime.env_enter(Box::new(env));
 
-        assert!(matches!(runtime.execute_command("runtime_and_args", &["Alice".into(), 42i64.into()], &HashMap::new()), DispatchResult::Continue));
-        
+        assert!(matches!(
+            runtime.execute_command(
+                "runtime_and_args",
+                &["Alice".into(), 42i64.into()],
+                &HashMap::new()
+            ),
+            DispatchResult::Continue
+        ));
+
         let cmds = commands.lock().unwrap();
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0], "runtime_and_args: Alice 42");
@@ -384,8 +413,11 @@ mod tests {
         let (env, commands, _) = RuntimeInjectionTestEnv::new();
         runtime.env_enter(Box::new(env));
 
-        assert!(matches!(runtime.execute_command("without_runtime", &["Bob".into()], &HashMap::new()), DispatchResult::Continue));
-        
+        assert!(matches!(
+            runtime.execute_command("without_runtime", &["Bob".into()], &HashMap::new()),
+            DispatchResult::Continue
+        ));
+
         let cmds = commands.lock().unwrap();
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0], "without_runtime: Bob");
@@ -397,174 +429,90 @@ mod tests {
         let (env, commands, accessed) = RuntimeInjectionTestEnv::new();
         runtime.env_enter(Box::new(env));
 
-        assert!(matches!(runtime.execute_command("runtime_first", &["Test".into()], &HashMap::new()), DispatchResult::Continue));
-        
+        assert!(matches!(
+            runtime.execute_command("runtime_first", &["Test".into()], &HashMap::new()),
+            DispatchResult::Continue
+        ));
+
         let cmds = commands.lock().unwrap();
         assert_eq!(cmds.len(), 1);
         assert_eq!(cmds[0], "runtime_first: Test");
         assert!(*accessed.lock().unwrap());
     }
 
-    // Test strict type checking
-    struct StrictTypeTestEnv {
-        last_error: Arc<Mutex<Option<String>>>,
-    }
-
-    impl StrictTypeTestEnv {
-        fn new() -> (Self, Arc<Mutex<Option<String>>>) {
-            let last_error = Arc::new(Mutex::new(None));
-            (Self { last_error: last_error.clone() }, last_error)
-        }
-    }
+    struct StrictTypeTestEnv;
 
     #[command_handler]
     impl StrictTypeTestEnv {
         #[command]
-        fn take_int(&mut self, _value: i64) {
-            self.last_error.lock().unwrap().take();
-        }
+        fn take_int(&mut self, _value: i64) {}
 
         #[command]
-        fn take_float(&mut self, _value: f64) {
-            self.last_error.lock().unwrap().take();
-        }
+        fn take_float(&mut self, _value: f64) {}
 
         #[command]
-        fn take_bool(&mut self, _value: bool) {
-            self.last_error.lock().unwrap().take();
-        }
+        fn take_bool(&mut self, _value: bool) {}
 
         #[command]
-        fn take_string(&mut self, _value: String) {
-            self.last_error.lock().unwrap().take();
-        }
+        fn take_string(&mut self, _value: String) {}
     }
 
     #[test]
-    fn test_strict_type_int_accepts_int() {
+    fn test_strict_type_checks() {
         let mut runtime = Runtime::new();
-        let (env, _) = StrictTypeTestEnv::new();
-        runtime.env_enter(Box::new(env));
+        runtime.env_enter(Box::new(StrictTypeTestEnv));
 
-        let result = runtime.execute_command("take_int", &[42i64.into()], &HashMap::new());
-        assert!(matches!(result, DispatchResult::Continue));
-    }
+        assert!(matches!(
+            runtime.execute_command("take_int", &[42i64.into()], &HashMap::new()),
+            DispatchResult::Continue
+        ));
 
-    #[test]
-    fn test_strict_type_int_rejects_float() {
-        let mut runtime = Runtime::new();
-        let (env, _) = StrictTypeTestEnv::new();
-        runtime.env_enter(Box::new(env));
-
-        let result = runtime.execute_command("take_int", &[3.14f64.into()], &HashMap::new());
-        assert!(matches!(result, DispatchResult::Error(_)));
-        if let DispatchResult::Error(err) = result {
-            assert!(err.to_string().contains("type mismatch"));
-            assert!(err.to_string().contains("expected Int, got Float"));
-        }
-    }
-
-    #[test]
-    fn test_strict_type_int_rejects_string() {
-        let mut runtime = Runtime::new();
-        let (env, _) = StrictTypeTestEnv::new();
-        runtime.env_enter(Box::new(env));
+        let result = runtime.execute_command("take_int", &[2.5f64.into()], &HashMap::new());
+        assert!(
+            matches!(result, DispatchResult::Error(ref e) if e.to_string().contains("expected Int, got Float"))
+        );
 
         let result = runtime.execute_command("take_int", &["hello".into()], &HashMap::new());
-        assert!(matches!(result, DispatchResult::Error(_)));
-        if let DispatchResult::Error(err) = result {
-            assert!(err.to_string().contains("type mismatch"));
-            assert!(err.to_string().contains("expected Int, got String"));
-        }
-    }
+        assert!(
+            matches!(result, DispatchResult::Error(ref e) if e.to_string().contains("expected Int, got String"))
+        );
 
-    #[test]
-    fn test_strict_type_float_accepts_float() {
-        let mut runtime = Runtime::new();
-        let (env, _) = StrictTypeTestEnv::new();
-        runtime.env_enter(Box::new(env));
-
-        let result = runtime.execute_command("take_float", &[3.14f64.into()], &HashMap::new());
-        assert!(matches!(result, DispatchResult::Continue));
-    }
-
-    #[test]
-    fn test_strict_type_float_rejects_int_without_attribute() {
-        let mut runtime = Runtime::new();
-        let (env, _) = StrictTypeTestEnv::new();
-        runtime.env_enter(Box::new(env));
+        assert!(matches!(
+            runtime.execute_command("take_float", &[2.5f64.into()], &HashMap::new()),
+            DispatchResult::Continue
+        ));
 
         let result = runtime.execute_command("take_float", &[42i64.into()], &HashMap::new());
-        assert!(matches!(result, DispatchResult::Error(_)));
-        if let DispatchResult::Error(err) = result {
-            assert!(err.to_string().contains("type mismatch"));
-            assert!(err.to_string().contains("expected Float, got Int"));
-        }
-    }
-
-    #[test]
-    fn test_strict_type_float_rejects_string() {
-        let mut runtime = Runtime::new();
-        let (env, _) = StrictTypeTestEnv::new();
-        runtime.env_enter(Box::new(env));
+        assert!(
+            matches!(result, DispatchResult::Error(ref e) if e.to_string().contains("expected Float, got Int"))
+        );
 
         let result = runtime.execute_command("take_float", &["hello".into()], &HashMap::new());
-        assert!(matches!(result, DispatchResult::Error(_)));
-        if let DispatchResult::Error(err) = result {
-            assert!(err.to_string().contains("type mismatch"));
-            assert!(err.to_string().contains("expected Float, got String"));
-        }
-    }
+        assert!(
+            matches!(result, DispatchResult::Error(ref e) if e.to_string().contains("expected Float, got String"))
+        );
 
-    #[test]
-    fn test_strict_type_bool_accepts_bool() {
-        let mut runtime = Runtime::new();
-        let (env, _) = StrictTypeTestEnv::new();
-        runtime.env_enter(Box::new(env));
-
-        let result = runtime.execute_command("take_bool", &[true.into()], &HashMap::new());
-        assert!(matches!(result, DispatchResult::Continue));
-    }
-
-    #[test]
-    fn test_strict_type_bool_rejects_int() {
-        let mut runtime = Runtime::new();
-        let (env, _) = StrictTypeTestEnv::new();
-        runtime.env_enter(Box::new(env));
+        assert!(matches!(
+            runtime.execute_command("take_bool", &[true.into()], &HashMap::new()),
+            DispatchResult::Continue
+        ));
 
         let result = runtime.execute_command("take_bool", &[1i64.into()], &HashMap::new());
-        assert!(matches!(result, DispatchResult::Error(_)));
-        if let DispatchResult::Error(err) = result {
-            assert!(err.to_string().contains("type mismatch"));
-            assert!(err.to_string().contains("expected Bool, got Int"));
-        }
-    }
+        assert!(
+            matches!(result, DispatchResult::Error(ref e) if e.to_string().contains("expected Bool, got Int"))
+        );
 
-    #[test]
-    fn test_strict_type_string_accepts_string() {
-        let mut runtime = Runtime::new();
-        let (env, _) = StrictTypeTestEnv::new();
-        runtime.env_enter(Box::new(env));
-
-        let result = runtime.execute_command("take_string", &["hello".into()], &HashMap::new());
-        assert!(matches!(result, DispatchResult::Continue));
-    }
-
-    #[test]
-    fn test_strict_type_string_rejects_int() {
-        let mut runtime = Runtime::new();
-        let (env, _) = StrictTypeTestEnv::new();
-        runtime.env_enter(Box::new(env));
+        assert!(matches!(
+            runtime.execute_command("take_string", &["hello".into()], &HashMap::new()),
+            DispatchResult::Continue
+        ));
 
         let result = runtime.execute_command("take_string", &[42i64.into()], &HashMap::new());
-        assert!(matches!(result, DispatchResult::Error(_)));
-        if let DispatchResult::Error(err) = result {
-            assert!(err.to_string().contains("type mismatch"));
-            assert!(err.to_string().contains("expected String, got Int"));
-        }
+        assert!(
+            matches!(result, DispatchResult::Error(ref e) if e.to_string().contains("expected String, got Int"))
+        );
     }
 
-    // Test allow_int_to_float option in command attribute
     struct AllowIntToFloatTestEnv {
         received_value: Arc<Mutex<Option<f64>>>,
     }
@@ -572,60 +520,182 @@ mod tests {
     impl AllowIntToFloatTestEnv {
         fn new() -> (Self, Arc<Mutex<Option<f64>>>) {
             let received_value = Arc::new(Mutex::new(None));
-            (Self { received_value: received_value.clone() }, received_value)
+            (
+                Self {
+                    received_value: received_value.clone(),
+                },
+                received_value,
+            )
         }
     }
 
     #[command_handler]
     impl AllowIntToFloatTestEnv {
-        #[command(allow_int_to_float)]
-        fn take_float_with_int(&mut self, value: f64) {
+        #[command(name = "take_float_with_int", allow_int_to_float)]
+        fn take_float_fn(&mut self, value: f64) {
             *self.received_value.lock().unwrap() = Some(value);
         }
     }
 
     #[test]
-    fn test_allow_int_to_float_accepts_int() {
+    fn test_allow_int_to_float_combined_attrs() {
         let mut runtime = Runtime::new();
         let (env, received) = AllowIntToFloatTestEnv::new();
         runtime.env_enter(Box::new(env));
 
-        let result = runtime.execute_command("take_float_with_int", &[42i64.into()], &HashMap::new());
-        assert!(matches!(result, DispatchResult::Continue));
+        assert!(matches!(
+            runtime.execute_command("take_float_with_int", &[42i64.into()], &HashMap::new()),
+            DispatchResult::Continue
+        ));
         assert_eq!(*received.lock().unwrap(), Some(42.0));
+
+        assert!(matches!(
+            runtime.execute_command("take_float_with_int", &[2.5f64.into()], &HashMap::new()),
+            DispatchResult::Continue
+        ));
+        assert_eq!(*received.lock().unwrap(), Some(2.5));
+
+        let result =
+            runtime.execute_command("take_float_with_int", &["hello".into()], &HashMap::new());
+        assert!(
+            matches!(result, DispatchResult::Error(ref e) if e.to_string().contains("expected Float, got String"))
+        );
     }
 
-    #[test]
-    fn test_allow_int_to_float_accepts_float() {
-        let mut runtime = Runtime::new();
-        let (env, received) = AllowIntToFloatTestEnv::new();
-        runtime.env_enter(Box::new(env));
-
-        let result = runtime.execute_command("take_float_with_int", &[3.14f64.into()], &HashMap::new());
-        assert!(matches!(result, DispatchResult::Continue));
-        assert_eq!(*received.lock().unwrap(), Some(3.14));
+    struct AdvancedMacroEnv {
+        log: SharedLog,
     }
 
-    #[test]
-    fn test_allow_int_to_float_rejects_string() {
-        let mut runtime = Runtime::new();
-        let (env, _) = AllowIntToFloatTestEnv::new();
-        runtime.env_enter(Box::new(env));
-
-        let result = runtime.execute_command("take_float_with_int", &["hello".into()], &HashMap::new());
-        assert!(matches!(result, DispatchResult::Error(_)));
-        if let DispatchResult::Error(err) = result {
-            assert!(err.to_string().contains("type mismatch"));
-            assert!(err.to_string().contains("expected Float, got String"));
+    impl AdvancedMacroEnv {
+        fn new() -> (Self, SharedLog) {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            (Self { log: log.clone() }, log)
         }
     }
 
+    #[command_handler]
+    impl AdvancedMacroEnv {
+        #[command(name = "move")]
+        fn move_actor(
+            &mut self,
+            x: i64,
+            y: Option<i64>,
+            #[kwarg] speed: Option<f64>,
+            #[kwarg(name = "tag")] alias_tag: Option<String>,
+        ) {
+            self.log.lock().unwrap().push(format!(
+                "move:x={x},y={:?},speed={:?},tag={:?}",
+                y, speed, alias_tag
+            ));
+        }
+
+        #[command]
+        fn configure(
+            &mut self,
+            name: &str,
+            items: Vec<String>,
+            opts: HashMap<String, i64>,
+            raw: Option<CompositeValue>,
+        ) {
+            let mut opt_pairs: Vec<(String, i64)> = opts.into_iter().collect();
+            opt_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+            self.log.lock().unwrap().push(format!(
+                "configure:{name}:{items:?}:{opt_pairs:?}:{}",
+                raw.is_some()
+            ));
+        }
+
+        #[command]
+        fn choices(&mut self, prompt: String, #[rest] options: Vec<String>) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("choices:{prompt}:{options:?}"));
+        }
+
+        #[command]
+        fn inspect(&mut self, cmd: &Command, #[rest] rest: &[Value]) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("inspect:{}:{}", cmd.name(), rest.len()));
+        }
+
+        #[command(fallback)]
+        fn handle_unknown(
+            &mut self,
+            name: &str,
+            args: &[Value],
+            kwargs: &HashMap<String, CompositeValue>,
+        ) {
+            self.log.lock().unwrap().push(format!(
+                "fallback:{name}:args={}:kwargs={}",
+                args.len(),
+                kwargs.len()
+            ));
+        }
+    }
+
+    #[test]
+    fn test_macro_kwargs_options_rest_and_fallback() {
+        let mut runtime = Runtime::new();
+        let (env, log) = AdvancedMacroEnv::new();
+        runtime.env_enter(Box::new(env));
+
+        let script = r#"
+#move 10 20 speed(1.5) tag("fast")
+#move x(3) y(4)
+#move 7
+#configure "hero" items("sword", "shield") opts(hp: 100, mp: 50)
+#choices "Pick one" "A" "B" "C"
+#inspect 1 2 3
+#custom_dyn "hello" flag(true)
+"#;
+        runtime.execute_str(script).unwrap();
+
+        let entries = log.lock().unwrap();
+        assert_eq!(entries[0], "fallback:@start:args=0:kwargs=0");
+        assert_eq!(
+            entries[1],
+            "move:x=10,y=Some(20),speed=Some(1.5),tag=Some(\"fast\")"
+        );
+        assert_eq!(entries[2], "move:x=3,y=Some(4),speed=None,tag=None");
+        assert_eq!(entries[3], "move:x=7,y=None,speed=None,tag=None");
+        assert_eq!(
+            entries[4],
+            "configure:hero:[\"sword\", \"shield\"]:[(\"hp\", 100), (\"mp\", 50)]:false"
+        );
+        assert_eq!(entries[5], "choices:Pick one:[\"A\", \"B\", \"C\"]");
+        assert_eq!(entries[6], "inspect:inspect:3");
+        assert_eq!(entries[7], "fallback:custom_dyn:args=1:kwargs=1");
+        assert_eq!(entries[8], "fallback:@end:args=0:kwargs=0");
+    }
+
+    #[test]
+    fn test_macro_missing_required_and_extra_positional_errors() {
+        let mut runtime = Runtime::new();
+        let (env, _) = AdvancedMacroEnv::new();
+        runtime.env_enter(Box::new(env));
+
+        let err = runtime.execute_str("#move").unwrap_err();
+        assert!(
+            err.to_string().contains("missing required argument 'x'"),
+            "unexpected error: {err}"
+        );
+
+        let err = runtime.execute_str("#move 1 2 3").unwrap_err();
+        assert!(
+            err.to_string().contains("expects at most 2 positional"),
+            "unexpected error: {err}"
+        );
+    }
+
     struct MacroFlowEnv {
-        log: Arc<Mutex<Vec<String>>>,
+        log: SharedLog,
     }
 
     impl MacroFlowEnv {
-        fn new() -> (Self, Arc<Mutex<Vec<String>>>) {
+        fn new() -> (Self, SharedLog) {
             let log = Arc::new(Mutex::new(Vec::new()));
             (Self { log: log.clone() }, log)
         }

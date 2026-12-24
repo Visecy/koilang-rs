@@ -117,9 +117,9 @@ checksum = "92ecc6618181def0457392ccd0ee51198e065e016d1d527a7ac1b6dc7c1f09d2"
 
 [[package]]
 name = "koicore"
-version = "0.2.2"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0ef7c8196e9cb954d536418c6011fe53784c56d7258c4c1a6ba81314555926a"
+checksum = "5b50c31dd70e79efcb7ce87b59d8f3d4514c4cd4a15f6f34d6e8f57fe5350a2f"
 dependencies = [
  "encoding_rs",
  "nom",

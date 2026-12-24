@@ -6,6 +6,9 @@ use std::fmt;
 use std::io;
 use thiserror::Error;
 
+/// Predicate type used by [`DispatchResult::Probe`].
+pub type ProbeStrategy = Box<dyn FnMut(&Command, usize) -> bool>;
+
 /// Format a call stack slice for error messages.
 fn format_stack(stack: &[CallFrameInfo]) -> String {
     stack
@@ -32,9 +35,9 @@ pub enum KoiError {
         name: String,
     },
 
-    /// Parse error from koicore.
+    /// Parse error from koicore (boxed to keep `KoiError` small).
     #[error("Parse error: {0}")]
-    Parse(#[from] koicore::parser::ParseError),
+    Parse(#[from] Box<koicore::parser::ParseError>),
 
     /// IO error.
     #[error("IO error: {0}")]
@@ -94,6 +97,12 @@ pub enum KoiError {
     },
 }
 
+impl From<koicore::parser::ParseError> for KoiError {
+    fn from(err: koicore::parser::ParseError) -> Self {
+        Self::Parse(Box::new(err))
+    }
+}
+
 /// Result of command dispatch.
 ///
 /// Represents normal continuation, a unified jump/switch, a nested call,
@@ -120,7 +129,7 @@ pub enum DispatchResult<E = KoiError> {
     /// Scan forward in the current unit's cache/parser.
     Probe {
         /// Predicate matching the target command.
-        strategy: Box<dyn FnMut(&Command, usize) -> bool>,
+        strategy: ProbeStrategy,
         /// Relative offset applied when `jump == true`.
         offset: i32,
         /// If `true`, jump to `matched_pos + offset`; if `false`, only fill cache.

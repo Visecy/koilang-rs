@@ -2,13 +2,13 @@ use proc_macro::TokenStream;
 use proc_macro2::Span;
 use quote::quote;
 use syn::{
-    parse_macro_input, Attribute, Expr, ExprLit, ImplItem, ItemFn, ItemImpl, Lit, Meta, MetaNameValue,
-    Pat, PatType, Type, TypeReference,
+    Attribute, GenericArgument, ImplItem, ItemFn, ItemImpl, LitStr, Pat, PatType, PathArguments,
+    Type, TypeReference, TypeSlice, parse_macro_input,
 };
 
-/// The crate name to use for koilang types.
-/// When the macro is used within the `koilang` library crate itself (including unit tests),
-/// we use `crate::`. In integration tests and external crates, we use `::koilang::`.
+/// The crate path to use for koilang types.
+/// When used inside the `koilang` library crate itself (including unit tests),
+/// emit `crate`; in integration tests and external crates, emit `::koilang`.
 fn koilang_crate() -> proc_macro2::TokenStream {
     let crate_name = std::env::var("CARGO_CRATE_NAME").unwrap_or_default();
     if crate_name == "koilang" {
@@ -22,108 +22,120 @@ fn koilang_crate() -> proc_macro2::TokenStream {
 struct CommandOptions {
     name: String,
     allow_int_to_float: bool,
+    fallback: bool,
 }
 
-/// Parse options from the `#[command]` attribute.
-///
-/// Supports:
-/// - `#[command]` - uses function name as command name
-/// - `#[command(name = "custom_name")]` - uses specified name
-/// - `#[command(allow_int_to_float)]` - enables int-to-float conversion
-/// - `#[command(name = "custom_name", allow_int_to_float)]` - both options
 fn parse_command_options(attrs: &[Attribute], default_name: &str) -> syn::Result<CommandOptions> {
+    let mut name = default_name.to_string();
+    let mut has_explicit_name = false;
+    let mut allow_int_to_float = false;
+    let mut fallback = false;
+
     for attr in attrs {
-        if attr.path().is_ident("command") {
-            let mut name = default_name.to_string();
-            let mut allow_int_to_float = false;
-
-            let meta_result = attr.parse_args::<Meta>();
-            match meta_result {
-                Ok(meta) => {
-                    match meta {
-                        Meta::Path(_) => {
-                            // `#[command(allow_int_to_float)]` - single path
-                            if let Some(segment) = meta.path().segments.last() {
-                                if segment.ident == "allow_int_to_float" {
-                                    allow_int_to_float = true;
-                                }
-                            }
-                        }
-                        Meta::NameValue(MetaNameValue { path, value, .. }) => {
-                            // `#[command(name = "custom_name")]`
-                            if path.is_ident("name") {
-                                if let Expr::Lit(ExprLit {
-                                    lit: Lit::Str(lit_str),
-                                    ..
-                                }) = value
-                                {
-                                    name = lit_str.value();
-                                } else {
-                                    return Err(syn::Error::new(
-                                        Span::call_site(),
-                                        "expected string literal for 'name'",
-                                    ));
-                                }
-                            }
-                        }
-                        Meta::List(meta_list) => {
-                            // `#[command(name = "custom_name", allow_int_to_float)]`
-                            let nested: syn::punctuated::Punctuated<Meta, syn::Token![,]> =
-                                meta_list.parse_args_with(syn::punctuated::Punctuated::parse_terminated)?;
-                            
-                            for nested_meta in nested {
-                                match nested_meta {
-                                    Meta::NameValue(MetaNameValue { path, value, .. }) => {
-                                        if path.is_ident("name") {
-                                            if let Expr::Lit(ExprLit {
-                                                lit: Lit::Str(lit_str),
-                                                ..
-                                            }) = value
-                                            {
-                                                name = lit_str.value();
-                                            } else {
-                                                return Err(syn::Error::new(
-                                                    Span::call_site(),
-                                                    "expected string literal for 'name'",
-                                                ));
-                                            }
-                                        }
-                                    }
-                                    Meta::Path(path) => {
-                                        if path.is_ident("allow_int_to_float") {
-                                            allow_int_to_float = true;
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(_) => {
-                    // No arguments provided, use defaults
-                    return Ok(CommandOptions {
-                        name: default_name.to_string(),
-                        allow_int_to_float: false,
-                    });
-                }
-            }
-
-            return Ok(CommandOptions { name, allow_int_to_float });
+        if !attr.path().is_ident("command") {
+            continue;
         }
+        if matches!(attr.meta, syn::Meta::Path(_)) {
+            continue;
+        }
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("name") {
+                let value = meta.value()?;
+                let lit: LitStr = value.parse()?;
+                name = lit.value();
+                has_explicit_name = true;
+                Ok(())
+            } else if meta.path.is_ident("allow_int_to_float") {
+                allow_int_to_float = true;
+                Ok(())
+            } else if meta.path.is_ident("fallback") {
+                fallback = true;
+                Ok(())
+            } else {
+                Err(meta.error(
+                    "unsupported #[command] option; expected `name = \"...\"`, `allow_int_to_float`, or `fallback`",
+                ))
+            }
+        })?;
     }
+
+    if fallback && has_explicit_name {
+        return Err(syn::Error::new(
+            Span::call_site(),
+            "#[command(fallback)] cannot be combined with `name = \"...\"`",
+        ));
+    }
+
     Ok(CommandOptions {
-        name: default_name.to_string(),
-        allow_int_to_float: false,
+        name,
+        allow_int_to_float,
+        fallback,
     })
 }
 
-/// Check if a function has the `#[command]` attribute.
 fn has_command_attr(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| attr.path().is_ident("command"))
 }
 
-/// Check if a type is `&mut Runtime`.
+struct ParamAttrs {
+    kwarg_only: bool,
+    kwarg_alias: Option<String>,
+    is_rest: bool,
+}
+
+fn parse_and_strip_param_attrs(attrs: &mut Vec<Attribute>) -> syn::Result<ParamAttrs> {
+    let mut kwarg_only = false;
+    let mut kwarg_alias = None;
+    let mut is_rest = false;
+
+    for attr in attrs.iter() {
+        if attr.path().is_ident("kwarg") {
+            kwarg_only = true;
+            if !matches!(attr.meta, syn::Meta::Path(_)) {
+                attr.parse_nested_meta(|meta| {
+                    if meta.path.is_ident("name") {
+                        let value = meta.value()?;
+                        let lit: LitStr = value.parse()?;
+                        kwarg_alias = Some(lit.value());
+                        Ok(())
+                    } else {
+                        Err(meta.error("unsupported #[kwarg] option; expected `name = \"...\"`"))
+                    }
+                })?;
+            }
+        } else if attr.path().is_ident("rest") {
+            is_rest = true;
+        }
+    }
+
+    if kwarg_only && is_rest {
+        return Err(syn::Error::new(
+            Span::call_site(),
+            "parameter cannot have both #[kwarg] and #[rest]",
+        ));
+    }
+
+    attrs.retain(|a| !a.path().is_ident("kwarg") && !a.path().is_ident("rest"));
+
+    Ok(ParamAttrs {
+        kwarg_only,
+        kwarg_alias,
+        is_rest,
+    })
+}
+
+fn last_ident_name(ty: &Type) -> Option<String> {
+    if let Type::Path(type_path) = ty {
+        type_path
+            .path
+            .segments
+            .last()
+            .map(|seg| seg.ident.to_string())
+    } else {
+        None
+    }
+}
+
 fn is_runtime_type(ty: &Type) -> bool {
     if let Type::Reference(TypeReference {
         mutability: Some(_),
@@ -131,195 +143,424 @@ fn is_runtime_type(ty: &Type) -> bool {
         ..
     }) = ty
     {
-        if let Type::Path(type_path) = &**elem {
-            if let Some(segment) = type_path.path.segments.last() {
-                return segment.ident == "Runtime";
-            }
-        }
+        return last_ident_name(elem).as_deref() == Some("Runtime");
     }
     false
 }
 
-/// Generate argument extraction code for a function parameter.
-///
-/// This generates code that converts a `Value` to the appropriate Rust type
-/// with strict type checking. Returns a runtime error on type mismatch.
-/// Returns `Ok(None)` for Runtime parameters (they are injected, not extracted).
-fn generate_arg_extraction(
+fn is_command_ref_type(ty: &Type) -> bool {
+    if let Type::Reference(TypeReference {
+        mutability: None,
+        elem,
+        ..
+    }) = ty
+    {
+        return last_ident_name(elem).as_deref() == Some("Command");
+    }
+    false
+}
+
+fn is_str_ref_type(ty: &Type) -> bool {
+    if let Type::Reference(TypeReference {
+        mutability: None,
+        elem,
+        ..
+    }) = ty
+    {
+        return last_ident_name(elem).as_deref() == Some("str");
+    }
+    false
+}
+
+fn is_value_slice_ref(ty: &Type) -> bool {
+    if let Type::Reference(TypeReference {
+        mutability: None,
+        elem,
+        ..
+    }) = ty
+        && let Type::Slice(TypeSlice { elem: inner, .. }) = &**elem
+    {
+        return last_ident_name(inner).as_deref() == Some("Value");
+    }
+    false
+}
+
+fn is_kwargs_map_ref(ty: &Type) -> bool {
+    if let Type::Reference(TypeReference {
+        mutability: None,
+        elem,
+        ..
+    }) = ty
+    {
+        return last_ident_name(elem).as_deref() == Some("HashMap");
+    }
+    false
+}
+
+fn unwrap_option(ty: &Type) -> Option<&Type> {
+    let Type::Path(type_path) = ty else {
+        return None;
+    };
+    let seg = type_path.path.segments.last()?;
+    if seg.ident != "Option" {
+        return None;
+    }
+    let PathArguments::AngleBracketed(ref args) = seg.arguments else {
+        return None;
+    };
+    match args.args.first()? {
+        GenericArgument::Type(inner) => Some(inner),
+        _ => None,
+    }
+}
+
+fn unwrap_vec(ty: &Type) -> Option<&Type> {
+    let Type::Path(type_path) = ty else {
+        return None;
+    };
+    let seg = type_path.path.segments.last()?;
+    if seg.ident != "Vec" {
+        return None;
+    }
+    let PathArguments::AngleBracketed(ref args) = seg.arguments else {
+        return None;
+    };
+    match args.args.first()? {
+        GenericArgument::Type(inner) => Some(inner),
+        _ => None,
+    }
+}
+
+fn unwrap_hashmap_value(ty: &Type) -> Option<&Type> {
+    let Type::Path(type_path) = ty else {
+        return None;
+    };
+    let seg = type_path.path.segments.last()?;
+    if seg.ident != "HashMap" {
+        return None;
+    }
+    let PathArguments::AngleBracketed(ref args) = seg.arguments else {
+        return None;
+    };
+    let mut iter = args.args.iter();
+    let key_ty = match iter.next()? {
+        GenericArgument::Type(t) => t,
+        _ => return None,
+    };
+    if last_ident_name(key_ty).as_deref() != Some("String") {
+        return None;
+    }
+    match iter.next()? {
+        GenericArgument::Type(val_ty) => Some(val_ty),
+        _ => None,
+    }
+}
+
+fn is_supported_scalar(ty: &Type) -> bool {
+    matches!(
+        last_ident_name(ty).as_deref(),
+        Some("String" | "i32" | "i64" | "usize" | "f32" | "f64" | "bool" | "Value")
+    )
+}
+
+fn is_composite_value(ty: &Type) -> bool {
+    last_ident_name(ty).as_deref() == Some("CompositeValue")
+}
+
+/// Classification for a single parameter in a normal `#[command]` method.
+enum ParamBinding {
+    Runtime,
+    CommandRef,
+    RestSlice {
+        start_idx: usize,
+    },
+    Extracted {
+        extraction: proc_macro2::TokenStream,
+        var_ident: syn::Ident,
+        consumes_positional: bool,
+        is_rest: bool,
+    },
+}
+
+fn build_param_binding(
     pat: &Pat,
     ty: &Type,
-    index: usize,
+    pos_idx: usize,
+    param_attrs: &ParamAttrs,
     allow_int_to_float: bool,
     koi: &proc_macro2::TokenStream,
-) -> syn::Result<Option<proc_macro2::TokenStream>> {
+) -> syn::Result<ParamBinding> {
     if is_runtime_type(ty) {
-        return Ok(None);
+        return Ok(ParamBinding::Runtime);
+    }
+    if is_command_ref_type(ty) {
+        return Ok(ParamBinding::CommandRef);
     }
 
-    let var_name = match pat {
-        Pat::Ident(pat_ident) => &pat_ident.ident,
+    let var_ident = match pat {
+        Pat::Ident(pat_ident) => pat_ident.ident.clone(),
         _ => {
-            return Err(syn::Error::new(
-                Span::call_site(),
-                "only simple identifiers are supported as parameter names",
-            ))
-        }
-    };
-
-    let extraction = match ty {
-        Type::Path(type_path) if type_path.path.is_ident("String") => {
-            quote! {
-                let #var_name: String = match args.get(#index) {
-                    Some(koicore::command::Value::String(s)) => s.clone(),
-                    Some(other) => {
-                        let type_name = match other {
-                            koicore::command::Value::Int(_) => "Int",
-                            koicore::command::Value::Float(_) => "Float",
-                            koicore::command::Value::String(_) => "String",
-                            koicore::command::Value::Bool(_) => "Bool",
-                        };
-                        return #koi::DispatchResult::Error(#koi::KoiError::runtime(
-                            format!("type mismatch for argument {}: expected String, got {}", #index, type_name)
-                        ));
-                    }
-                    None => String::new(),
-                };
-            }
-        }
-        Type::Reference(type_ref) => {
-            if let Type::Path(inner_path) = &*type_ref.elem {
-                if inner_path.path.is_ident("str") {
-                    quote! {
-                        let #var_name: &str = match args.get(#index) {
-                            Some(koicore::command::Value::String(s)) => s.as_str(),
-                            Some(other) => {
-                                let type_name = match other {
-                                    koicore::command::Value::Int(_) => "Int",
-                                    koicore::command::Value::Float(_) => "Float",
-                                    koicore::command::Value::String(_) => "String",
-                                    koicore::command::Value::Bool(_) => "Bool",
-                                };
-                                return #koi::DispatchResult::Error(#koi::KoiError::runtime(
-                                    format!("type mismatch for argument {}: expected String, got {}", #index, type_name)
-                                ));
-                            }
-                            None => "",
-                        };
-                    }
-                } else {
-                    return Err(syn::Error::new(
-                        Span::call_site(),
-                        format!("unsupported reference type for parameter '{}'", var_name),
-                    ));
-                }
-            } else {
-                return Err(syn::Error::new(
-                    Span::call_site(),
-                    format!("unsupported reference type for parameter '{}'", var_name),
-                ));
-            }
-        }
-        Type::Path(type_path) => {
-            let type_str = quote!(#type_path).to_string();
-            match type_str.as_str() {
-                "i32" | "i64" => {
-                    quote! {
-                        let #var_name: #type_path = match args.get(#index) {
-                            Some(koicore::command::Value::Int(i)) => *i as #type_path,
-                            Some(other) => {
-                                let type_name = match other {
-                                    koicore::command::Value::Int(_) => "Int",
-                                    koicore::command::Value::Float(_) => "Float",
-                                    koicore::command::Value::String(_) => "String",
-                                    koicore::command::Value::Bool(_) => "Bool",
-                                };
-                                return #koi::DispatchResult::Error(#koi::KoiError::runtime(
-                                    format!("type mismatch for argument {}: expected Int, got {}", #index, type_name)
-                                ));
-                            }
-                            None => 0 as #type_path,
-                        };
-                    }
-                }
-                "f32" | "f64" => {
-                    if allow_int_to_float {
-                        quote! {
-                            let #var_name: #type_path = match args.get(#index) {
-                                Some(koicore::command::Value::Float(f)) => *f as #type_path,
-                                Some(koicore::command::Value::Int(i)) => *i as #type_path,
-                                Some(other) => {
-                                    let type_name = match other {
-                                        koicore::command::Value::Int(_) => "Int",
-                                        koicore::command::Value::Float(_) => "Float",
-                                        koicore::command::Value::String(_) => "String",
-                                        koicore::command::Value::Bool(_) => "Bool",
-                                    };
-                                    return #koi::DispatchResult::Error(#koi::KoiError::runtime(
-                                        format!("type mismatch for argument {}: expected Float, got {}", #index, type_name)
-                                    ));
-                                }
-                                None => 0.0 as #type_path,
-                            };
-                        }
-                    } else {
-                        quote! {
-                            let #var_name: #type_path = match args.get(#index) {
-                                Some(koicore::command::Value::Float(f)) => *f as #type_path,
-                                Some(other) => {
-                                    let type_name = match other {
-                                        koicore::command::Value::Int(_) => "Int",
-                                        koicore::command::Value::Float(_) => "Float",
-                                        koicore::command::Value::String(_) => "String",
-                                        koicore::command::Value::Bool(_) => "Bool",
-                                    };
-                                    return #koi::DispatchResult::Error(#koi::KoiError::runtime(
-                                        format!("type mismatch for argument {}: expected Float, got {}", #index, type_name)
-                                    ));
-                                }
-                                None => 0.0 as #type_path,
-                            };
-                        }
-                    }
-                }
-                "bool" => {
-                    quote! {
-                        let #var_name: bool = match args.get(#index) {
-                            Some(koicore::command::Value::Bool(b)) => *b,
-                            Some(other) => {
-                                let type_name = match other {
-                                    koicore::command::Value::Int(_) => "Int",
-                                    koicore::command::Value::Float(_) => "Float",
-                                    koicore::command::Value::String(_) => "String",
-                                    koicore::command::Value::Bool(_) => "Bool",
-                                };
-                                return #koi::DispatchResult::Error(#koi::KoiError::runtime(
-                                    format!("type mismatch for argument {}: expected Bool, got {}", #index, type_name)
-                                ));
-                            }
-                            None => false,
-                        };
-                    }
-                }
-                _ => {
-                    return Err(syn::Error::new(
-                        Span::call_site(),
-                        format!(
-                            "unsupported type '{}' for parameter '{}'",
-                            type_str, var_name
-                        ),
-                    ));
-                }
-            }
-        }
-        _ => {
-            return Err(syn::Error::new(
-                Span::call_site(),
-                format!("unsupported type for parameter '{}'", var_name),
+            return Err(syn::Error::new_spanned(
+                pat,
+                "only simple identifiers are supported as #[command] parameter names",
             ));
         }
     };
 
-    Ok(Some(extraction))
+    let param_name = param_attrs
+        .kwarg_alias
+        .clone()
+        .unwrap_or_else(|| var_ident.to_string());
+
+    // Handle `#[rest]` variadic positional parameter.
+    if param_attrs.is_rest {
+        if is_value_slice_ref(ty) {
+            return Ok(ParamBinding::RestSlice { start_idx: pos_idx });
+        }
+        if let Some(elem_ty) = unwrap_vec(ty)
+            && is_supported_scalar(elem_ty)
+        {
+            let extraction = quote! {
+                let #var_ident: Vec<#elem_ty> = match #koi::__private::extract_rest::<#elem_ty>(
+                    args,
+                    #pos_idx,
+                    #param_name,
+                    #allow_int_to_float,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return #koi::DispatchResult::Error(e),
+                };
+            };
+            return Ok(ParamBinding::Extracted {
+                extraction,
+                var_ident,
+                consumes_positional: false,
+                is_rest: true,
+            });
+        }
+        return Err(syn::Error::new_spanned(
+            ty,
+            "#[rest] requires `&[Value]` or `Vec<T>` where T is a supported scalar/Value type",
+        ));
+    }
+
+    let kwarg_only = param_attrs.kwarg_only;
+
+    // Handle `Option<Inner>`.
+    if let Some(inner) = unwrap_option(ty) {
+        if is_str_ref_type(inner) {
+            let extraction = quote! {
+                let #var_ident: Option<&str> = match #koi::__private::extract_opt_str(
+                    args,
+                    kwargs,
+                    #pos_idx,
+                    #param_name,
+                    #kwarg_only,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return #koi::DispatchResult::Error(e),
+                };
+            };
+            return Ok(ParamBinding::Extracted {
+                extraction,
+                var_ident,
+                consumes_positional: !kwarg_only,
+                is_rest: false,
+            });
+        }
+        if let Some(elem_ty) = unwrap_vec(inner)
+            && is_supported_scalar(elem_ty)
+        {
+            let extraction = quote! {
+                let #var_ident: Option<Vec<#elem_ty>> = match #koi::__private::extract_opt_list::<#elem_ty>(
+                    kwargs,
+                    #param_name,
+                    #allow_int_to_float,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return #koi::DispatchResult::Error(e),
+                };
+            };
+            return Ok(ParamBinding::Extracted {
+                extraction,
+                var_ident,
+                consumes_positional: false,
+                is_rest: false,
+            });
+        }
+        if let Some(val_ty) = unwrap_hashmap_value(inner)
+            && is_supported_scalar(val_ty)
+        {
+            let extraction = quote! {
+                let #var_ident: Option<::std::collections::HashMap<String, #val_ty>> =
+                    match #koi::__private::extract_opt_dict::<#val_ty>(
+                        kwargs,
+                        #param_name,
+                        #allow_int_to_float,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return #koi::DispatchResult::Error(e),
+                    };
+            };
+            return Ok(ParamBinding::Extracted {
+                extraction,
+                var_ident,
+                consumes_positional: false,
+                is_rest: false,
+            });
+        }
+        if is_composite_value(inner) {
+            let extraction = quote! {
+                let #var_ident: Option<#koi::CompositeValue> =
+                    match #koi::__private::extract_opt_composite(kwargs, #param_name) {
+                        Ok(v) => v,
+                        Err(e) => return #koi::DispatchResult::Error(e),
+                    };
+            };
+            return Ok(ParamBinding::Extracted {
+                extraction,
+                var_ident,
+                consumes_positional: false,
+                is_rest: false,
+            });
+        }
+        if is_supported_scalar(inner) {
+            let extraction = quote! {
+                let #var_ident: Option<#inner> = match #koi::__private::extract_opt_scalar::<#inner>(
+                    args,
+                    kwargs,
+                    #pos_idx,
+                    #param_name,
+                    #kwarg_only,
+                    #allow_int_to_float,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return #koi::DispatchResult::Error(e),
+                };
+            };
+            return Ok(ParamBinding::Extracted {
+                extraction,
+                var_ident,
+                consumes_positional: !kwarg_only,
+                is_rest: false,
+            });
+        }
+        return Err(syn::Error::new_spanned(
+            ty,
+            format!(
+                "unsupported Option inner type for parameter '{}'",
+                var_ident
+            ),
+        ));
+    }
+
+    // Required types
+    if is_str_ref_type(ty) {
+        let extraction = quote! {
+            let #var_ident: &str = match #koi::__private::extract_str(
+                args,
+                kwargs,
+                #pos_idx,
+                #param_name,
+                #kwarg_only,
+            ) {
+                Ok(v) => v,
+                Err(e) => return #koi::DispatchResult::Error(e),
+            };
+        };
+        return Ok(ParamBinding::Extracted {
+            extraction,
+            var_ident,
+            consumes_positional: !kwarg_only,
+            is_rest: false,
+        });
+    }
+
+    if let Some(elem_ty) = unwrap_vec(ty)
+        && is_supported_scalar(elem_ty)
+    {
+        let extraction = quote! {
+            let #var_ident: Vec<#elem_ty> = match #koi::__private::extract_list::<#elem_ty>(
+                kwargs,
+                #param_name,
+                #allow_int_to_float,
+            ) {
+                Ok(v) => v,
+                Err(e) => return #koi::DispatchResult::Error(e),
+            };
+        };
+        return Ok(ParamBinding::Extracted {
+            extraction,
+            var_ident,
+            consumes_positional: false,
+            is_rest: false,
+        });
+    }
+
+    if let Some(val_ty) = unwrap_hashmap_value(ty)
+        && is_supported_scalar(val_ty)
+    {
+        let extraction = quote! {
+            let #var_ident: ::std::collections::HashMap<String, #val_ty> =
+                match #koi::__private::extract_dict::<#val_ty>(
+                    kwargs,
+                    #param_name,
+                    #allow_int_to_float,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return #koi::DispatchResult::Error(e),
+                };
+        };
+        return Ok(ParamBinding::Extracted {
+            extraction,
+            var_ident,
+            consumes_positional: false,
+            is_rest: false,
+        });
+    }
+
+    if is_composite_value(ty) {
+        let extraction = quote! {
+            let #var_ident: #koi::CompositeValue =
+                match #koi::__private::extract_composite(kwargs, #param_name) {
+                    Ok(v) => v,
+                    Err(e) => return #koi::DispatchResult::Error(e),
+                };
+        };
+        return Ok(ParamBinding::Extracted {
+            extraction,
+            var_ident,
+            consumes_positional: false,
+            is_rest: false,
+        });
+    }
+
+    if is_supported_scalar(ty) {
+        let extraction = quote! {
+            let #var_ident: #ty = match #koi::__private::extract_scalar::<#ty>(
+                args,
+                kwargs,
+                #pos_idx,
+                #param_name,
+                #kwarg_only,
+                #allow_int_to_float,
+            ) {
+                Ok(v) => v,
+                Err(e) => return #koi::DispatchResult::Error(e),
+            };
+        };
+        return Ok(ParamBinding::Extracted {
+            extraction,
+            var_ident,
+            consumes_positional: !kwarg_only,
+            is_rest: false,
+        });
+    }
+
+    Err(syn::Error::new_spanned(
+        ty,
+        format!("unsupported parameter type for '{}'", var_ident),
+    ))
 }
 
 /// Return-type classification for a `#[command]` method.
@@ -361,28 +602,52 @@ fn classify_return_type(output: &syn::ReturnType) -> syn::Result<HandlerReturnKi
     }
 }
 
-/// Attribute macro for marking a function as a command.
+fn emit_call_expr(
+    method_ident: &syn::Ident,
+    arg_expressions: &[proc_macro2::TokenStream],
+    return_kind: HandlerReturnKind,
+    koi: &proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    match return_kind {
+        HandlerReturnKind::Unit => quote! {
+            self.#method_ident(#(#arg_expressions),*);
+            #koi::DispatchResult::Continue
+        },
+        HandlerReturnKind::DispatchResult => quote! {
+            self.#method_ident(#(#arg_expressions),*)
+        },
+        HandlerReturnKind::Result => quote! {
+            match self.#method_ident(#(#arg_expressions),*) {
+                Ok(()) => #koi::DispatchResult::Continue,
+                Err(e) => #koi::DispatchResult::Error(e.into()),
+            }
+        },
+    }
+}
+
+fn emit_command_binding(koi: &proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    quote! {
+        let __koi_cmd_owned: #koi::Command = match runtime.current_command() {
+            Some(c) => c.clone(),
+            None => {
+                let mut __params: Vec<#koi::Parameter> = args.iter().cloned().map(#koi::Parameter::from).collect();
+                for (__k, __v) in kwargs {
+                    __params.push(#koi::Parameter::Composite(__k.clone(), __v.clone()));
+                }
+                #koi::Command::new(name, __params)
+            }
+        };
+        let __koi_cmd_ref: &#koi::Command = &__koi_cmd_owned;
+    }
+}
+
+/// Attribute macro for marking a method inside a `#[command_handler]` impl block as a KoiLang command.
 ///
-/// This macro is used to annotate methods that represent KoiLang commands.
-/// It can be used with various options:
-///
-/// - `#[command]` - uses the function name as the command name
+/// Supported options:
+/// - `#[command]` - uses the method name as the command name
 /// - `#[command(name = "custom_name")]` - uses the specified command name
-/// - `#[command(allow_int_to_float)]` - enables int-to-float conversion for float params
-/// - `#[command(name = "custom_name", allow_int_to_float)]` - both options
-///
-/// # Examples
-///
-/// ```rust
-/// #[command]
-/// fn greet(&mut self, name: String) { ... }
-///
-/// #[command(name = "@start")]
-/// fn on_start(&mut self) { ... }
-///
-/// #[command(allow_int_to_float)]
-/// fn take_number(&mut self, value: f64) { ... }
-/// ```
+/// - `#[command(allow_int_to_float)]` - allows integers for float parameters
+/// - `#[command(fallback)]` - catches all unhandled commands in the impl block
 #[proc_macro_attribute]
 pub fn command(attr: TokenStream, item: TokenStream) -> TokenStream {
     let _attr = proc_macro2::TokenStream::from(attr);
@@ -393,112 +658,182 @@ pub fn command(attr: TokenStream, item: TokenStream) -> TokenStream {
     TokenStream::from(expanded)
 }
 
-/// Attribute macro for generating a `CommandHandler` implementation.
-///
-/// This macro should be placed on an impl block. It will:
-/// 1. Find all methods marked with `#[command]`
-/// 2. Generate a `CommandHandler` trait implementation
-/// 3. Create a `handle_command` method that dispatches to the marked methods
-///
-/// # Examples
-///
-/// ```rust,ignore
-/// #[command_handler]
-/// impl MyEnv {
-///     #[command]
-///     fn greet(&mut self, name: String) { ... }
-///
-///     #[command(name = "@start")]
-///     fn on_start(&mut self) { ... }
-///
-///     #[command(allow_int_to_float)]
-///     fn take_number(&mut self, value: f64) { ... }
-/// }
-/// ```
+/// Attribute macro for generating a `CommandHandler` implementation from an `impl` block.
 #[proc_macro_attribute]
 pub fn command_handler(_attr: TokenStream, item: TokenStream) -> TokenStream {
-    let input_impl = parse_macro_input!(item as ItemImpl);
-    let self_ty = &input_impl.self_ty;
+    let mut input_impl = parse_macro_input!(item as ItemImpl);
+    let self_ty = input_impl.self_ty.clone();
     let koi = koilang_crate();
 
-    let mut command_methods = Vec::new();
-
-    for item in &input_impl.items {
-        if let ImplItem::Fn(method) = item {
-            if has_command_attr(&method.attrs) {
-                let method_name = method.sig.ident.to_string();
-                let options = match parse_command_options(&method.attrs, &method_name) {
-                    Ok(opts) => opts,
-                    Err(e) => return e.to_compile_error().into(),
-                };
-                command_methods.push((options.name, method.clone(), options.allow_int_to_float));
-            }
-        }
-    }
-
     let mut match_arms = Vec::new();
+    let mut fallback_arm: Option<proc_macro2::TokenStream> = None;
 
-    for (cmd_name, method, allow_int_to_float) in command_methods {
-        let method_ident = &method.sig.ident;
-        let cmd_name_lit = cmd_name;
-
-        let mut arg_extractions = Vec::new();
-        let mut arg_expressions = Vec::new();
-        let mut arg_index: usize = 0;
-
-        for param in method.sig.inputs.iter().skip(1) {
-            if let syn::FnArg::Typed(PatType { pat, ty, .. }) = param {
-                if is_runtime_type(ty) {
-                    arg_expressions.push(quote!(runtime));
-                } else {
-                    match generate_arg_extraction(pat, ty, arg_index, allow_int_to_float, &koi) {
-                        Ok(Some(extraction)) => {
-                            arg_extractions.push(extraction);
-                            if let Pat::Ident(pat_ident) = &**pat {
-                                let var_name = &pat_ident.ident;
-                                arg_expressions.push(quote!(#var_name));
-                            }
-                            arg_index += 1;
-                        }
-                        Ok(None) => {
-                            arg_expressions.push(quote!(runtime));
-                        }
-                        Err(e) => return e.to_compile_error().into(),
-                    }
-                }
-            }
+    for item in &mut input_impl.items {
+        let ImplItem::Fn(method) = item else {
+            continue;
+        };
+        if !has_command_attr(&method.attrs) {
+            continue;
         }
 
+        let method_name = method.sig.ident.to_string();
+        let options = match parse_command_options(&method.attrs, &method_name) {
+            Ok(opts) => opts,
+            Err(e) => return e.to_compile_error().into(),
+        };
+
+        let method_ident = method.sig.ident.clone();
         let return_kind = match classify_return_type(&method.sig.output) {
             Ok(kind) => kind,
             Err(e) => return e.to_compile_error().into(),
         };
 
-        let call_expr = match return_kind {
-            HandlerReturnKind::Unit => quote! {
-                self.#method_ident(#(#arg_expressions),*);
-                #koi::DispatchResult::Continue
-            },
-            HandlerReturnKind::DispatchResult => quote! {
-                self.#method_ident(#(#arg_expressions),*)
-            },
-            HandlerReturnKind::Result => quote! {
-                match self.#method_ident(#(#arg_expressions),*) {
-                    Ok(()) => #koi::DispatchResult::Continue,
-                    Err(e) => #koi::DispatchResult::Error(e.into()),
+        if options.fallback {
+            if fallback_arm.is_some() {
+                return syn::Error::new_spanned(
+                    &method.sig.ident,
+                    "only one #[command(fallback)] method is allowed per impl block",
+                )
+                .to_compile_error()
+                .into();
+            }
+
+            let mut needs_cmd = false;
+            let mut arg_expressions = Vec::new();
+            for param in method.sig.inputs.iter_mut().skip(1) {
+                let syn::FnArg::Typed(PatType { attrs, ty, .. }) = param else {
+                    continue;
+                };
+                if let Err(e) = parse_and_strip_param_attrs(attrs) {
+                    return e.to_compile_error().into();
                 }
-            },
+                if is_runtime_type(ty) {
+                    arg_expressions.push(quote!(runtime));
+                } else if is_command_ref_type(ty) {
+                    needs_cmd = true;
+                    arg_expressions.push(quote!(__koi_cmd_ref));
+                } else if is_str_ref_type(ty) {
+                    arg_expressions.push(quote!(name));
+                } else if last_ident_name(ty).as_deref() == Some("String") {
+                    arg_expressions.push(quote!(name.to_string()));
+                } else if is_value_slice_ref(ty) {
+                    arg_expressions.push(quote!(args));
+                } else if is_kwargs_map_ref(ty) {
+                    arg_expressions.push(quote!(kwargs));
+                } else {
+                    return syn::Error::new_spanned(
+                        ty,
+                        "unsupported #[command(fallback)] parameter type; expected &str, String, &[Value], &HashMap<String, CompositeValue>, &Command, or &mut Runtime",
+                    )
+                    .to_compile_error()
+                    .into();
+                }
+            }
+
+            let cmd_setup = if needs_cmd {
+                emit_command_binding(&koi)
+            } else {
+                quote!()
+            };
+            let call_expr = emit_call_expr(&method_ident, &arg_expressions, return_kind, &koi);
+            fallback_arm = Some(quote! {
+                _ => {
+                    #cmd_setup
+                    #call_expr
+                }
+            });
+            continue;
+        }
+
+        let cmd_name_lit = options.name;
+        let mut arg_extractions = Vec::new();
+        let mut arg_expressions = Vec::new();
+        let mut pos_idx: usize = 0;
+        let mut has_rest = false;
+        let mut needs_cmd = false;
+
+        for param in method.sig.inputs.iter_mut().skip(1) {
+            let syn::FnArg::Typed(PatType { attrs, pat, ty, .. }) = param else {
+                continue;
+            };
+            let param_attrs = match parse_and_strip_param_attrs(attrs) {
+                Ok(pa) => pa,
+                Err(e) => return e.to_compile_error().into(),
+            };
+            let binding = match build_param_binding(
+                pat,
+                ty,
+                pos_idx,
+                &param_attrs,
+                options.allow_int_to_float,
+                &koi,
+            ) {
+                Ok(b) => b,
+                Err(e) => return e.to_compile_error().into(),
+            };
+            match binding {
+                ParamBinding::Runtime => {
+                    arg_expressions.push(quote!(runtime));
+                }
+                ParamBinding::CommandRef => {
+                    needs_cmd = true;
+                    arg_expressions.push(quote!(__koi_cmd_ref));
+                }
+                ParamBinding::RestSlice { start_idx } => {
+                    has_rest = true;
+                    arg_expressions.push(quote!(args.get(#start_idx..).unwrap_or(&[])));
+                }
+                ParamBinding::Extracted {
+                    extraction,
+                    var_ident,
+                    consumes_positional,
+                    is_rest,
+                } => {
+                    arg_extractions.push(extraction);
+                    arg_expressions.push(quote!(#var_ident));
+                    if consumes_positional {
+                        pos_idx += 1;
+                    }
+                    if is_rest {
+                        has_rest = true;
+                    }
+                }
+            }
+        }
+
+        let positional_check = if !has_rest && !needs_cmd {
+            quote! {
+                if let Err(e) = #koi::__private::check_max_positional(#cmd_name_lit, args, #pos_idx) {
+                    return #koi::DispatchResult::Error(e);
+                }
+            }
+        } else {
+            quote!()
         };
 
-        let match_arm = quote! {
+        let cmd_setup = if needs_cmd {
+            emit_command_binding(&koi)
+        } else {
+            quote!()
+        };
+
+        let call_expr = emit_call_expr(&method_ident, &arg_expressions, return_kind, &koi);
+
+        match_arms.push(quote! {
             #cmd_name_lit => {
+                #positional_check
+                #cmd_setup
                 #(#arg_extractions)*
                 #call_expr
             }
-        };
-
-        match_arms.push(match_arm);
+        });
     }
+
+    let default_arm = fallback_arm.unwrap_or_else(|| {
+        quote! {
+            _ => #koi::DispatchResult::Error(#koi::KoiError::command_not_found(name)),
+        }
+    });
 
     let expanded = quote! {
         #input_impl
@@ -508,12 +843,12 @@ pub fn command_handler(_attr: TokenStream, item: TokenStream) -> TokenStream {
                 &mut self,
                 name: &str,
                 args: &[#koi::Value],
-                _kwargs: &::std::collections::HashMap<String, #koi::Value>,
+                kwargs: &::std::collections::HashMap<String, #koi::CompositeValue>,
                 runtime: &mut #koi::Runtime,
             ) -> #koi::DispatchResult {
                 match name {
                     #(#match_arms)*
-                    _ => #koi::DispatchResult::Error(#koi::KoiError::command_not_found(name)),
+                    #default_arm
                 }
             }
         }

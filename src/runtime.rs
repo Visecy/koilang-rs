@@ -1,7 +1,7 @@
 //! Runtime module for KoiLang execution.
 //!
 //! This module provides the [`Runtime`] struct which orchestrates KoiLang script execution,
-//! including environment stack management, middleware support, per-source unit caching,
+//! including safe environment stack management, middleware interception, per-source unit caching,
 //! and unified single-file / multi-file control flow (`call`, `jump`, `ret`, `probe`).
 
 use crate::error::{DispatchResult, KoiError, Result};
@@ -10,14 +10,39 @@ use crate::source::{
     CallFrame, CallFrameInfo, EntryPoint, FileSourceResolver, ScriptUnit, SourceId, SourceResolver,
     SourceTarget,
 };
-use koicore::command::{Command, Value};
+use crate::writer::Writer;
+use koicore::command::{Command, CompositeValue, Parameter, Value};
 use koicore::parser::{Parser, ParserConfig, StringInputSource, TextInputSource};
+use koicore::writer::WriterConfig;
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
-/// Type alias for middleware functions.
+/// Continuation handle passed to middleware functions to invoke the remainder of the chain.
+pub struct Next<'a> {
+    middlewares: &'a [Arc<MiddlewareFn>],
+    index: usize,
+}
+
+impl<'a> Next<'a> {
+    /// Invoke the next middleware in the chain, or dispatch the command to the environment stack.
+    pub fn run(self, runtime: &mut Runtime, cmd: &Command) -> DispatchResult {
+        if let Some(mw) = self.middlewares.get(self.index) {
+            let next = Next {
+                middlewares: self.middlewares,
+                index: self.index + 1,
+            };
+            mw(runtime, cmd, next)
+        } else {
+            runtime.execute_command_internal(cmd)
+        }
+    }
+}
+
+/// Type alias for middleware functions intercepting command dispatch.
 pub type MiddlewareFn =
-    dyn Fn(&Runtime, &Command, &dyn Fn(&Command) -> Result<()>) -> Result<()>;
+    dyn Fn(&mut Runtime, &Command, Next<'_>) -> DispatchResult + Send + Sync + 'static;
 
 /// Type alias for a runtime-level label extractor callback.
 pub type LabelExtractorFn = dyn Fn(&Command) -> Option<String> + Send + 'static;
@@ -25,13 +50,21 @@ pub type LabelExtractorFn = dyn Fn(&Command) -> Option<String> + Send + 'static;
 /// Default maximum call stack depth (guards against circular `#include`).
 pub const DEFAULT_MAX_CALL_DEPTH: usize = 64;
 
+struct EnvSlot {
+    id: u64,
+    handler: Option<Box<dyn CommandHandler>>,
+}
+
 /// Runtime for executing KoiLang scripts across one or multiple files/sources.
 pub struct Runtime {
     /// Stack of environments for command handling (orthogonal to `call_stack`).
-    env_stack: Vec<Box<dyn CommandHandler>>,
+    env_stack: Vec<EnvSlot>,
 
-    /// Middleware chain.
-    middleware: Vec<Box<MiddlewareFn>>,
+    /// Monotonic identifier for environment slots.
+    next_env_id: u64,
+
+    /// Middleware chain (executed in registration order).
+    middleware: Vec<Arc<MiddlewareFn>>,
 
     /// Parser configuration.
     parser_config: Option<ParserConfig>,
@@ -69,6 +102,7 @@ impl Runtime {
     pub fn new() -> Self {
         Self {
             env_stack: Vec::new(),
+            next_env_id: 1,
             middleware: Vec::new(),
             parser_config: None,
             current_command: None,
@@ -88,6 +122,26 @@ impl Runtime {
         let mut runtime = Self::new();
         runtime.parser_config = Some(config);
         runtime
+    }
+
+    /// Create a [`Writer`] inheriting `command_threshold` from this runtime's parser config
+    /// when `config` is `None`.
+    pub fn get_writer<W: Write>(
+        &self,
+        writer: W,
+        config: Option<WriterConfig>,
+    ) -> Result<Writer<W>> {
+        let effective_config = match config {
+            Some(c) => c,
+            None => {
+                let mut c = WriterConfig::default();
+                if let Some(ref pc) = self.parser_config {
+                    c.command_threshold = pc.command_threshold;
+                }
+                c
+            }
+        };
+        Writer::new(writer, Some(effective_config))
     }
 
     /// Replace the source resolver (defaults to [`FileSourceResolver`]).
@@ -128,11 +182,8 @@ impl Runtime {
     /// Active frames' live parsers are preserved so streaming execution continues uninterrupted.
     pub fn disable_cache(&mut self) {
         self.cache_enabled = false;
-        let active_ids: HashSet<SourceId> = self
-            .call_stack
-            .iter()
-            .map(|f| f.unit_id.clone())
-            .collect();
+        let active_ids: HashSet<SourceId> =
+            self.call_stack.iter().map(|f| f.unit_id.clone()).collect();
         self.units.retain(|id, _| active_ids.contains(id));
         for unit in self.units.values_mut() {
             unit.commands.clear();
@@ -264,10 +315,7 @@ impl Runtime {
 
     /// Jump to a named label in the current unit.
     pub fn jump_to_label(&self, label: &str) -> DispatchResult {
-        self.jump(
-            SourceTarget::Current,
-            EntryPoint::Label(label.to_string()),
-        )
+        self.jump(SourceTarget::Current, EntryPoint::Label(label.to_string()))
     }
 
     /// Return early from the current call frame (e.g. `#return`).
@@ -330,12 +378,11 @@ impl Runtime {
                     if depth == 0 {
                         return true;
                     }
-                } else if depth == 1 {
-                    if let Some(ref alt) = alternative {
-                        if name == alt {
-                            return true;
-                        }
-                    }
+                } else if depth == 1
+                    && let Some(ref alt) = alternative
+                    && name == alt
+                {
+                    return true;
                 }
                 false
             },
@@ -343,38 +390,94 @@ impl Runtime {
         )
     }
 
+    /// Group multiple executions under a single `@start` / `@end` lifecycle session.
+    pub fn run_session<F, R>(&mut self, f: F) -> R
+    where
+        F: FnOnce(&mut Self) -> R,
+    {
+        let is_outermost = self.lifecycle_depth == 0;
+        self.lifecycle_depth += 1;
+
+        if is_outermost {
+            let ids: Vec<u64> = self.env_stack.iter().map(|s| s.id).collect();
+            for id in ids {
+                let _ = self.invoke_slot_by_id(id, "@start", &[], &HashMap::new());
+            }
+        }
+
+        let result = f(self);
+
+        self.lifecycle_depth -= 1;
+
+        if is_outermost {
+            let ids: Vec<u64> = self.env_stack.iter().rev().map(|s| s.id).collect();
+            for id in ids {
+                let _ = self.invoke_slot_by_id(id, "@end", &[], &HashMap::new());
+            }
+        }
+
+        result
+    }
+
     /// Enter an environment (push to stack).
     ///
     /// Dispatches `@start` to the new environment if inside an active session.
     pub fn env_enter(&mut self, env: Box<dyn CommandHandler>) {
-        self.env_stack.push(env);
+        let id = self.next_env_id;
+        self.next_env_id += 1;
+        self.env_stack.push(EnvSlot {
+            id,
+            handler: Some(env),
+        });
 
         if self.lifecycle_depth > 0 {
-            let runtime_ptr = self as *mut Runtime;
-            if let Some(top_env) = self.env_stack.last_mut() {
-                let runtime_ref = unsafe { &mut *runtime_ptr };
-                let _ = top_env.handle_command("@start", &[], &HashMap::new(), runtime_ref);
-            }
+            let _ = self.invoke_slot_by_id(id, "@start", &[], &HashMap::new());
         }
     }
 
-    /// Exit the current environment (pop from stack).
+    /// Exit the top environment (pop from stack).
     ///
-    /// Dispatches `@end` before removing the environment if inside an active session.
+    /// Dispatches `@end` if inside an active session. Safe to call even from inside
+    /// a handler belonging to the environment being exited.
     pub fn env_exit(&mut self) {
-        if let Some(mut env) = self.env_stack.pop() {
-            if self.lifecycle_depth > 0 {
-                let _ = env.handle_command("@end", &[], &HashMap::new(), self);
-            }
+        if let Some(slot) = self.env_stack.pop()
+            && let Some(mut env) = slot.handler
+            && self.lifecycle_depth > 0
+        {
+            let _ = env.handle_command("@end", &[], &HashMap::new(), self);
         }
     }
 
     /// Add middleware to the chain.
+    ///
+    /// Middlewares run in registration order around every dispatched command.
     pub fn add_middleware<F>(&mut self, middleware: F)
     where
-        F: Fn(&Runtime, &Command, &dyn Fn(&Command) -> Result<()>) -> Result<()> + 'static,
+        F: Fn(&mut Runtime, &Command, Next<'_>) -> DispatchResult + Send + Sync + 'static,
     {
-        self.middleware.push(Box::new(middleware));
+        self.middleware.push(Arc::new(middleware));
+    }
+
+    /// Safely take a handler out of its slot by `id`, invoke it with `&mut self`,
+    /// and restore it afterward (or run `@end` if it was popped during execution).
+    fn invoke_slot_by_id(
+        &mut self,
+        id: u64,
+        name: &str,
+        args: &[Value],
+        kwargs: &HashMap<String, CompositeValue>,
+    ) -> Option<DispatchResult> {
+        let idx = self.env_stack.iter().position(|s| s.id == id)?;
+        let mut env = self.env_stack[idx].handler.take()?;
+        let res = env.handle_command(name, args, kwargs, self);
+
+        if let Some(slot) = self.env_stack.iter_mut().find(|s| s.id == id) {
+            slot.handler = Some(env);
+        } else if self.lifecycle_depth > 0 && name != "@end" {
+            let _ = env.handle_command("@end", &[], &HashMap::new(), self);
+        }
+
+        Some(res)
     }
 
     fn alloc_anonymous_id(&mut self) -> SourceId {
@@ -415,7 +518,7 @@ impl Runtime {
                     unit.parser = None;
                     break;
                 }
-                Err(e) => return Err(KoiError::Parse(*e)),
+                Err(e) => return Err(KoiError::Parse(e)),
             }
         }
         Ok(())
@@ -463,7 +566,7 @@ impl Runtime {
                     unit.parser = None;
                     return Ok(None);
                 }
-                Err(e) => return Err(KoiError::Parse(*e)),
+                Err(e) => return Err(KoiError::Parse(e)),
             }
         }
     }
@@ -503,7 +606,6 @@ impl Runtime {
                         .get_mut(unit_id)
                         .ok_or_else(|| KoiError::runtime("Target script unit missing"))?;
 
-                    // Scan any already-cached commands that haven't been inspected yet.
                     while unit.labels_scanned_up_to < unit.commands.len() {
                         let idx = unit.labels_scanned_up_to;
                         unit.labels_scanned_up_to += 1;
@@ -515,7 +617,6 @@ impl Runtime {
                         }
                     }
 
-                    // Lazily pull from parser until the target label is found or EOF.
                     loop {
                         let Some(parser) = unit.parser.as_mut() else {
                             unit.eof_reached = true;
@@ -539,7 +640,7 @@ impl Runtime {
                                 unit.parser = None;
                                 break;
                             }
-                            Err(e) => return Err(KoiError::Parse(*e)),
+                            Err(e) => return Err(KoiError::Parse(e)),
                         }
                     }
                 }
@@ -562,7 +663,6 @@ impl Runtime {
         target: SourceTarget,
         entry: &EntryPoint,
     ) -> Result<(SourceId, usize)> {
-        // Fail fast on cache requirements before opening files.
         match entry {
             EntryPoint::Start => {}
             EntryPoint::Position(_) if !self.cache_enabled => {
@@ -655,29 +755,43 @@ impl Runtime {
         }
     }
 
-    /// Execute a command, searching the environment stack top to bottom.
+    /// Execute a command directly against the environment stack (top to bottom).
     fn execute_command_internal(&mut self, cmd: &Command) -> DispatchResult {
-        let name = cmd.name();
-        let args: Vec<Value> = cmd
-            .params()
-            .iter()
-            .filter_map(|p| match p {
-                koicore::command::Parameter::Basic(v) => Some(v.clone()),
-                _ => None,
-            })
-            .collect();
-        let kwargs = HashMap::new(); // TODO: Parse named parameters
-
-        let runtime_ptr = self as *mut Runtime;
-        for env in self.env_stack.iter_mut().rev() {
-            // SAFETY: We pass &mut Runtime to one handler at a time; handlers must not
-            // invalidate the slice being iterated.
-            let runtime_ref = unsafe { &mut *runtime_ptr };
-            match env.handle_command(&name, &args, &kwargs, runtime_ref) {
-                DispatchResult::Continue => return DispatchResult::Continue,
-                DispatchResult::Error(KoiError::CommandNotFound { .. }) => continue,
-                other => return other,
+        let name = cmd.name().to_string();
+        let mut args = Vec::new();
+        let mut kwargs = HashMap::new();
+        for param in cmd.params() {
+            match param {
+                Parameter::Basic(v) => args.push(v.clone()),
+                Parameter::Composite(k, v) => {
+                    kwargs.insert(k.clone(), v.clone());
+                }
             }
+        }
+
+        let prev_cmd = self.current_command.replace(cmd.clone());
+        let ids: Vec<u64> = self.env_stack.iter().rev().map(|s| s.id).collect();
+        let mut final_result = None;
+
+        for id in ids {
+            match self.invoke_slot_by_id(id, &name, &args, &kwargs) {
+                Some(DispatchResult::Continue) => {
+                    final_result = Some(DispatchResult::Continue);
+                    break;
+                }
+                Some(DispatchResult::Error(KoiError::CommandNotFound { .. })) => continue,
+                Some(other) => {
+                    final_result = Some(other);
+                    break;
+                }
+                None => continue,
+            }
+        }
+
+        self.current_command = prev_cmd;
+
+        if let Some(res) = final_result {
+            return res;
         }
 
         if name == "@annotation" {
@@ -688,19 +802,29 @@ impl Runtime {
     }
 
     fn dispatch(&mut self, cmd: &Command) -> DispatchResult {
-        self.execute_command_internal(cmd)
+        if self.middleware.is_empty() {
+            return self.execute_command_internal(cmd);
+        }
+        let mws = self.middleware.clone();
+        let next = Next {
+            middlewares: &mws,
+            index: 0,
+        };
+        next.run(self, cmd)
     }
 
     fn dispatch_args(
         &mut self,
         name: &str,
         args: &[Value],
-        _kwargs: &HashMap<String, Value>,
+        kwargs: &HashMap<String, CompositeValue>,
     ) -> DispatchResult {
-        use koicore::command::Parameter;
-        let params: Vec<Parameter> = args.iter().cloned().map(Parameter::from).collect();
+        let mut params: Vec<Parameter> = args.iter().cloned().map(Parameter::from).collect();
+        for (k, v) in kwargs {
+            params.push(Parameter::Composite(k.clone(), v.clone()));
+        }
         let cmd = Command::new(name, params);
-        self.execute_command_internal(&cmd)
+        self.dispatch(&cmd)
     }
 
     /// Execute a target source starting at `entry` via the single-level trampoline loop.
@@ -711,54 +835,28 @@ impl Runtime {
             ));
         }
 
-        let is_outermost = self.lifecycle_depth == 0;
-        self.lifecycle_depth += 1;
-
-        if is_outermost {
-            let runtime_ptr = self as *mut Runtime;
-            for env in self.env_stack.iter_mut() {
-                let runtime_ref = unsafe { &mut *runtime_ptr };
-                let _ = env.handle_command("@start", &[], &HashMap::new(), runtime_ref);
-            }
-        }
-
-        let result = match self.resolve_target_and_entry(target, &entry) {
+        self.run_session(|rt| match rt.resolve_target_and_entry(target, &entry) {
             Ok((unit_id, start_pos)) => {
-                self.call_stack.push(CallFrame {
+                rt.call_stack.push(CallFrame {
                     unit_id,
                     next_pos: start_pos,
                     current_pos: None,
                 });
-                let loop_result = self.trampoline_loop();
-                while let Some(frame) = self.call_stack.pop() {
-                    self.cleanup_unit_if_unused(&frame.unit_id);
+                let loop_result = rt.trampoline_loop();
+                while let Some(frame) = rt.call_stack.pop() {
+                    rt.cleanup_unit_if_unused(&frame.unit_id);
                 }
-                self.current_command = None;
+                rt.current_command = None;
                 loop_result
             }
             Err(err) => Err(err),
-        };
-
-        self.lifecycle_depth -= 1;
-
-        if is_outermost {
-            let runtime_ptr = self as *mut Runtime;
-            for env in self.env_stack.iter_mut().rev() {
-                let runtime_ref = unsafe { &mut *runtime_ptr };
-                let _ = env.handle_command("@end", &[], &HashMap::new(), runtime_ref);
-            }
-        }
-
-        result
+        })
     }
 
     /// Single-level trampoline execution loop driving `call_stack`.
     fn trampoline_loop(&mut self) -> Result<()> {
-        loop {
-            let (unit_id, next_pos) = match self.call_stack.last() {
-                Some(frame) => (frame.unit_id.clone(), frame.next_pos),
-                None => break,
-            };
+        while let Some(frame) = self.call_stack.last() {
+            let (unit_id, next_pos) = (frame.unit_id.clone(), frame.next_pos);
 
             let fetch_result: Result<Option<(Command, usize)>> = {
                 let unit = self
@@ -784,7 +882,7 @@ impl Runtime {
                             unit.parser = None;
                             Ok(None)
                         }
-                        Err(e) => Err(KoiError::Parse(*e)),
+                        Err(e) => Err(KoiError::Parse(e)),
                     }
                 } else {
                     Ok(None)
@@ -806,7 +904,6 @@ impl Runtime {
                 frame.current_pos = Some(exec_pos);
                 frame.next_pos = exec_pos + 1;
             }
-            self.current_command = Some(cmd.clone());
 
             match self.dispatch(&cmd) {
                 DispatchResult::Continue => {}
@@ -950,14 +1047,17 @@ impl Runtime {
         self.execute_target(SourceTarget::from(path.as_ref()), EntryPoint::Start)
     }
 
-    /// Get a reference to the environment stack.
-    pub fn env_stack(&self) -> &[Box<dyn CommandHandler>] {
-        &self.env_stack
+    /// Return the number of environments currently on the environment stack.
+    pub fn env_len(&self) -> usize {
+        self.env_stack.len()
     }
 
-    /// Get a mutable reference to the environment stack.
-    pub fn env_stack_mut(&mut self) -> &mut Vec<Box<dyn CommandHandler>> {
-        &mut self.env_stack
+    /// Return a read-only snapshot of non-borrowed environments on the stack.
+    pub fn env_stack(&self) -> Vec<&dyn CommandHandler> {
+        self.env_stack
+            .iter()
+            .filter_map(|s| s.handler.as_deref())
+            .collect()
     }
 
     /// Get the currently executing command.
@@ -965,40 +1065,52 @@ impl Runtime {
         self.current_command.as_ref()
     }
 
-    /// Execute a command programmatically through the runtime's dispatch chain.
+    /// Execute a command programmatically through the runtime's middleware and dispatch chain.
     pub fn execute_command(
         &mut self,
         name: &str,
         args: &[Value],
-        kwargs: &HashMap<String, Value>,
+        kwargs: &HashMap<String, CompositeValue>,
     ) -> DispatchResult {
         self.dispatch_args(name, args, kwargs)
     }
 
-    /// Execute a pre-constructed `Command` object through the runtime's dispatch chain.
+    /// Execute a pre-constructed `Command` object through the runtime's middleware and dispatch chain.
     pub fn execute_command_obj(&mut self, cmd: &Command) -> DispatchResult {
         self.dispatch(cmd)
     }
 
-    /// Execute a command directly on a specific environment.
+    /// Execute a command directly on a specific environment by stack index.
     pub fn execute_on_environment(
         &mut self,
         index: usize,
         name: &str,
         args: &[Value],
-        kwargs: &HashMap<String, Value>,
+        kwargs: &HashMap<String, CompositeValue>,
     ) -> DispatchResult {
-        if index >= self.env_stack.len() {
+        let Some(slot_id) = self.env_stack.get(index).map(|s| s.id) else {
             return DispatchResult::Error(KoiError::runtime(format!(
                 "Environment index {} out of bounds",
                 index
             )));
-        }
+        };
 
-        let runtime_ptr = self as *mut Runtime;
-        let env = &mut self.env_stack[index];
-        let runtime_ref = unsafe { &mut *runtime_ptr };
-        env.handle_command(name, args, kwargs, runtime_ref)
+        let mut params: Vec<Parameter> = args.iter().cloned().map(Parameter::from).collect();
+        for (k, v) in kwargs {
+            params.push(Parameter::Composite(k.clone(), v.clone()));
+        }
+        let cmd = Command::new(name, params);
+        let prev_cmd = self.current_command.replace(cmd);
+        let res = self
+            .invoke_slot_by_id(slot_id, name, args, kwargs)
+            .unwrap_or_else(|| {
+                DispatchResult::Error(KoiError::runtime(format!(
+                    "Environment at index {} is currently borrowed",
+                    index
+                )))
+            });
+        self.current_command = prev_cmd;
+        res
     }
 
     /// Create a command builder for fluent command construction.
@@ -1023,7 +1135,7 @@ pub struct CommandBuilder<'a> {
     runtime: &'a mut Runtime,
     name: String,
     args: Vec<Value>,
-    kwargs: HashMap<String, Value>,
+    kwargs: HashMap<String, CompositeValue>,
 }
 
 impl<'a> CommandBuilder<'a> {
@@ -1033,8 +1145,8 @@ impl<'a> CommandBuilder<'a> {
         self
     }
 
-    /// Add a named argument.
-    pub fn kwarg(mut self, key: &str, value: impl Into<Value>) -> Self {
+    /// Add a named/composite argument.
+    pub fn kwarg(mut self, key: &str, value: impl Into<CompositeValue>) -> Self {
         self.kwargs.insert(key.to_string(), value.into());
         self
     }
@@ -1072,7 +1184,7 @@ mod tests {
             &mut self,
             name: &str,
             _args: &[Value],
-            _kwargs: &HashMap<String, Value>,
+            _kwargs: &HashMap<String, CompositeValue>,
             _runtime: &mut Runtime,
         ) -> DispatchResult {
             self.commands.lock().unwrap().push(name.to_string());
@@ -1095,9 +1207,11 @@ mod tests {
         let (env, _) = TestEnv::new();
 
         runtime.env_enter(Box::new(env));
+        assert_eq!(runtime.env_len(), 1);
         assert_eq!(runtime.env_stack().len(), 1);
 
         runtime.env_exit();
+        assert_eq!(runtime.env_len(), 0);
         assert_eq!(runtime.env_stack().len(), 0);
     }
 
@@ -1139,20 +1253,199 @@ mod tests {
     }
 
     #[test]
-    fn test_command_builder() {
+    fn test_command_builder_with_composite_kwargs() {
         let mut runtime = Runtime::new();
-        let (env, commands) = TestEnv::new();
-        runtime.env_enter(Box::new(env));
+        let received = Arc::new(Mutex::new(HashMap::<String, CompositeValue>::new()));
+
+        struct CaptureEnv(Arc<Mutex<HashMap<String, CompositeValue>>>);
+        impl CommandHandler for CaptureEnv {
+            fn handle_command(
+                &mut self,
+                _name: &str,
+                _args: &[Value],
+                kwargs: &HashMap<String, CompositeValue>,
+                _runtime: &mut Runtime,
+            ) -> DispatchResult {
+                *self.0.lock().unwrap() = kwargs.clone();
+                DispatchResult::Continue
+            }
+        }
+
+        runtime.env_enter(Box::new(CaptureEnv(received.clone())));
 
         let result = runtime
             .cmd("test")
             .arg("arg1")
             .arg(42)
             .kwarg("key", "value")
+            .kwarg("tags", vec!["a", "b"])
             .execute();
         assert!(matches!(result, DispatchResult::Continue));
 
-        assert_eq!(commands.lock().unwrap().len(), 1);
+        let map = received.lock().unwrap();
+        assert_eq!(
+            map.get("key"),
+            Some(&CompositeValue::Single(Value::String("value".into())))
+        );
+        assert_eq!(
+            map.get("tags"),
+            Some(&CompositeValue::List(vec!["a".into(), "b".into()]))
+        );
+    }
+
+    #[test]
+    fn test_middleware_chain_modify_and_short_circuit() {
+        let mut runtime = Runtime::new();
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        struct LogEnv(Arc<Mutex<Vec<String>>>);
+        impl CommandHandler for LogEnv {
+            fn handle_command(
+                &mut self,
+                name: &str,
+                _args: &[Value],
+                _kwargs: &HashMap<String, CompositeValue>,
+                _runtime: &mut Runtime,
+            ) -> DispatchResult {
+                self.0.lock().unwrap().push(format!("env:{name}"));
+                DispatchResult::Continue
+            }
+        }
+        runtime.env_enter(Box::new(LogEnv(log.clone())));
+
+        let log1 = log.clone();
+        runtime.add_middleware(move |rt, cmd, next| {
+            log1.lock()
+                .unwrap()
+                .push(format!("mw1:before:{}", cmd.name()));
+            let res = next.run(rt, cmd);
+            log1.lock()
+                .unwrap()
+                .push(format!("mw1:after:{}", cmd.name()));
+            res
+        });
+
+        let log2 = log.clone();
+        runtime.add_middleware(move |rt, cmd, next| {
+            if cmd.name() == "skip" {
+                log2.lock().unwrap().push("mw2:skipped".into());
+                return DispatchResult::Continue;
+            }
+            if cmd.name() == "alias" {
+                let replaced = Command::new("real", cmd.params().to_vec());
+                return next.run(rt, &replaced);
+            }
+            next.run(rt, cmd)
+        });
+
+        runtime.execute_str("#alias\n#skip\n").unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "env:@start",
+                "mw1:before:alias",
+                "env:real",
+                "mw1:after:alias",
+                "mw1:before:skip",
+                "mw2:skipped",
+                "mw1:after:skip",
+                "env:@end",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_safe_env_enter_and_self_exit_inside_handler() {
+        let mut runtime = Runtime::new();
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        struct ChildEnv(Arc<Mutex<Vec<String>>>);
+        impl CommandHandler for ChildEnv {
+            fn handle_command(
+                &mut self,
+                name: &str,
+                _args: &[Value],
+                _kwargs: &HashMap<String, CompositeValue>,
+                runtime: &mut Runtime,
+            ) -> DispatchResult {
+                self.0.lock().unwrap().push(format!("child:{name}"));
+                if name == "leave" {
+                    runtime.env_exit();
+                }
+                DispatchResult::Continue
+            }
+        }
+
+        struct ParentEnv(Arc<Mutex<Vec<String>>>);
+        impl CommandHandler for ParentEnv {
+            fn handle_command(
+                &mut self,
+                name: &str,
+                _args: &[Value],
+                _kwargs: &HashMap<String, CompositeValue>,
+                runtime: &mut Runtime,
+            ) -> DispatchResult {
+                self.0.lock().unwrap().push(format!("parent:{name}"));
+                if name == "spawn" {
+                    // Push multiple environments to force Vec reallocation while parent is executing.
+                    for _ in 0..8 {
+                        runtime.env_enter(Box::new(ChildEnv(self.0.clone())));
+                    }
+                    for _ in 0..7 {
+                        runtime.env_exit();
+                    }
+                }
+                DispatchResult::Continue
+            }
+        }
+
+        runtime.env_enter(Box::new(ParentEnv(log.clone())));
+        runtime
+            .execute_str("#spawn\n#ping\n#leave\n#after\n")
+            .unwrap();
+
+        let entries = log.lock().unwrap();
+        assert!(entries.contains(&"parent:spawn".to_string()));
+        assert!(entries.contains(&"child:ping".to_string()));
+        assert!(entries.contains(&"child:leave".to_string()));
+        assert!(entries.contains(&"child:@end".to_string()));
+        assert!(entries.contains(&"parent:after".to_string()));
+        assert_eq!(entries.last().map(String::as_str), Some("parent:@end"));
+    }
+
+    #[test]
+    fn test_run_session_shares_single_lifecycle() {
+        let mut runtime = Runtime::new();
+        let (env, commands) = TestEnv::new();
+        runtime.env_enter(Box::new(env));
+
+        runtime
+            .run_session(|rt| -> Result<()> {
+                rt.execute_str("#first")?;
+                rt.execute_str("#second")?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(
+            *commands.lock().unwrap(),
+            vec!["@start", "first", "second", "@end"]
+        );
+    }
+
+    #[test]
+    fn test_get_writer_inherits_command_threshold() {
+        let cfg = ParserConfig {
+            command_threshold: 2,
+            ..Default::default()
+        };
+        let runtime = Runtime::with_config(cfg);
+        let mut buf = Vec::new();
+        {
+            let mut writer = runtime.get_writer(&mut buf, None).unwrap();
+            writer.command("hello", &[], &HashMap::new()).unwrap();
+        }
+        assert_eq!(String::from_utf8(buf).unwrap(), "##hello\n");
     }
 
     #[test]
