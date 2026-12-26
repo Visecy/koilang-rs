@@ -990,7 +990,12 @@ impl Runtime {
                     match matched {
                         Some(matched_pos) => {
                             if jump {
-                                let raw_target = matched_pos as i64 + offset as i64;
+                                let raw_target = (matched_pos as i64)
+                                    .checked_add(offset as i64)
+                                    .ok_or_else(|| {
+                                        KoiError::runtime("Jump target position overflow")
+                                            .with_context(self.call_stack(), Some(&ast))
+                                    })?;
                                 if raw_target < 0 {
                                     return Err(KoiError::runtime(format!(
                                         "Jump target position {} cannot be negative",
@@ -1002,7 +1007,10 @@ impl Runtime {
                                 self.fill_unit_cache_to(&current_unit_id, target_pos)
                                     .map_err(|e| e.with_context(self.call_stack(), Some(&ast)))?;
                                 let (len, eof) = {
-                                    let u = self.units.get(&current_unit_id).unwrap();
+                                    let u = self.units.get(&current_unit_id).ok_or_else(|| {
+                                        KoiError::runtime("Active script unit missing")
+                                            .with_context(self.call_stack(), Some(&ast))
+                                    })?;
                                     (u.commands.len(), u.eof_reached)
                                 };
                                 let valid =
