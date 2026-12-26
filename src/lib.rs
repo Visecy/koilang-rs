@@ -116,7 +116,7 @@ pub mod __private {
 }
 
 // Public exports
-pub use error::{DispatchResult, KoiError, ProbeStrategy, Result};
+pub use error::{ArgTarget, DispatchResult, KoiError, ProbeStrategy, Result};
 pub use handler::CommandHandler;
 pub use runtime::{CommandBuilder, MiddlewareFn, Next, Runtime};
 pub use source::{
@@ -127,10 +127,14 @@ pub use writer::{OptionsProxy, Writer};
 // Re-export macros
 pub use koilang_macros::{command, command_handler};
 
-// Re-export koicore types for convenience
-pub use koicore::command::{Command, CompositeValue, Parameter, Value};
-pub use koicore::parser::{Parser, ParserConfig, TextInputSource};
+// Re-export koicore / koiast types for convenience
+pub use koicore::koiast;
+pub use koicore::parser::{ParseError, ParseErrorKind, Parser, ParserConfig, TextInputSource};
 pub use koicore::writer::{FormatterOptions, ParamFormatSelector, WriterConfig};
+pub use koicore::{
+    AstCommand, Command, CompositeValue, Diagnostic, DiagnosticLabel, LineCol, LineIndex,
+    Parameter, SourceLocation, Span, Spanned, SpannedCompositeValue, SpannedParameter, Value,
+};
 
 #[cfg(test)]
 mod tests {

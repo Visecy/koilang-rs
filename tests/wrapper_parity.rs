@@ -174,3 +174,48 @@ fn test_writer_round_trip_with_runtime_threshold_and_scopes() {
         ]
     );
 }
+
+#[test]
+fn test_runtime_span_diagnostics_for_argument_and_unknown_command() {
+    struct StrictEnv;
+    #[command_handler]
+    impl StrictEnv {
+        #[command]
+        fn move_to(&mut self, _x: i64, _y: i64) {}
+    }
+
+    let mut rt = Runtime::new();
+    rt.env_enter(Box::new(StrictEnv));
+
+    let script = "\n#move_to 10 \"bad_y\"\n";
+    let err = rt.execute_str(script).unwrap_err();
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains("ArgumentError"),
+        "expected ArgumentError diagnostic, got:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("--> <string>:2:13"),
+        "expected exact column 13 for \"bad_y\", got:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("^^^^^^^"),
+        "expected caret span over \"bad_y\", got:\n{rendered}"
+    );
+    assert!(err.diagnostic().is_some());
+
+    let err_missing = rt.execute_str("\n\n#no_such_cmd 1 2\n").unwrap_err();
+    let rendered_missing = err_missing.to_string();
+    assert!(
+        rendered_missing.contains("CommandNotFound"),
+        "got:\n{rendered_missing}"
+    );
+    assert!(
+        rendered_missing.contains("--> <string>:3:2"),
+        "expected command name span at 3:2, got:\n{rendered_missing}"
+    );
+    assert!(
+        rendered_missing.contains("^^^^^^^^^^^"),
+        "expected carets over no_such_cmd, got:\n{rendered_missing}"
+    );
+}

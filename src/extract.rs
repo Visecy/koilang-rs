@@ -1,9 +1,6 @@
 //! Internal parameter extraction helpers used by `#[command_handler]` macro expansion.
-//!
-//! Exposed via `koilang::__private` so generated code does not depend on callers
-//! importing `koicore` directly.
 
-use crate::error::{KoiError, Result};
+use crate::error::{ArgTarget, KoiError, Result};
 use koicore::command::{CompositeValue, Value};
 use std::collections::HashMap;
 
@@ -132,17 +129,20 @@ fn lookup_scalar<'a>(
     pos_idx: usize,
     name: &str,
     kwarg_only: bool,
-) -> Result<Option<&'a Value>> {
+) -> Result<Option<(&'a Value, ArgTarget)>> {
     if !kwarg_only && let Some(val) = args.get(pos_idx) {
-        return Ok(Some(val));
+        return Ok(Some((val, ArgTarget::Positional(pos_idx))));
     }
     match kwargs.get(name) {
-        Some(CompositeValue::Single(val)) => Ok(Some(val)),
-        Some(other) => Err(KoiError::runtime(format!(
-            "type mismatch for argument '{}': expected single value, got {}",
-            name,
-            composite_type_name(other)
-        ))),
+        Some(CompositeValue::Single(val)) => Ok(Some((val, ArgTarget::Keyword(name.to_string())))),
+        Some(other) => Err(KoiError::argument(
+            ArgTarget::Keyword(name.to_string()),
+            format!(
+                "type mismatch for argument '{}': expected single value, got {}",
+                name,
+                composite_type_name(other)
+            ),
+        )),
         None => Ok(None),
     }
 }
@@ -156,10 +156,19 @@ pub fn extract_scalar<T: FromValue>(
     kwarg_only: bool,
     allow_int_to_float: bool,
 ) -> Result<T> {
-    let val = lookup_scalar(args, kwargs, pos_idx, name, kwarg_only)?
-        .ok_or_else(|| KoiError::runtime(format!("missing required argument '{}'", name)))?;
-    T::from_value(val, allow_int_to_float)
-        .map_err(|msg| KoiError::runtime(format!("type mismatch for argument '{}': {}", name, msg)))
+    let (val, target) =
+        lookup_scalar(args, kwargs, pos_idx, name, kwarg_only)?.ok_or_else(|| {
+            KoiError::argument(
+                ArgTarget::Command,
+                format!("missing required argument '{}'", name),
+            )
+        })?;
+    T::from_value(val, allow_int_to_float).map_err(|msg| {
+        KoiError::argument(
+            target,
+            format!("type mismatch for argument '{}': {}", name, msg),
+        )
+    })
 }
 
 /// Extract an optional scalar argument from `args[pos_idx]` or `kwargs[name]`.
@@ -172,10 +181,13 @@ pub fn extract_opt_scalar<T: FromValue>(
     allow_int_to_float: bool,
 ) -> Result<Option<T>> {
     match lookup_scalar(args, kwargs, pos_idx, name, kwarg_only)? {
-        Some(val) => T::from_value(val, allow_int_to_float)
+        Some((val, target)) => T::from_value(val, allow_int_to_float)
             .map(Some)
             .map_err(|msg| {
-                KoiError::runtime(format!("type mismatch for argument '{}': {}", name, msg))
+                KoiError::argument(
+                    target,
+                    format!("type mismatch for argument '{}': {}", name, msg),
+                )
             }),
         None => Ok(None),
     }
@@ -189,15 +201,23 @@ pub fn extract_str<'a>(
     name: &str,
     kwarg_only: bool,
 ) -> Result<&'a str> {
-    let val = lookup_scalar(args, kwargs, pos_idx, name, kwarg_only)?
-        .ok_or_else(|| KoiError::runtime(format!("missing required argument '{}'", name)))?;
+    let (val, target) =
+        lookup_scalar(args, kwargs, pos_idx, name, kwarg_only)?.ok_or_else(|| {
+            KoiError::argument(
+                ArgTarget::Command,
+                format!("missing required argument '{}'", name),
+            )
+        })?;
     match val {
         Value::String(s) => Ok(s.as_str()),
-        other => Err(KoiError::runtime(format!(
-            "type mismatch for argument '{}': expected String, got {}",
-            name,
-            value_type_name(other)
-        ))),
+        other => Err(KoiError::argument(
+            target,
+            format!(
+                "type mismatch for argument '{}': expected String, got {}",
+                name,
+                value_type_name(other)
+            ),
+        )),
     }
 }
 
@@ -210,12 +230,15 @@ pub fn extract_opt_str<'a>(
     kwarg_only: bool,
 ) -> Result<Option<&'a str>> {
     match lookup_scalar(args, kwargs, pos_idx, name, kwarg_only)? {
-        Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(other) => Err(KoiError::runtime(format!(
-            "type mismatch for argument '{}': expected String, got {}",
-            name,
-            value_type_name(other)
-        ))),
+        Some((Value::String(s), _)) => Ok(Some(s.as_str())),
+        Some((other, target)) => Err(KoiError::argument(
+            target,
+            format!(
+                "type mismatch for argument '{}': expected String, got {}",
+                name,
+                value_type_name(other)
+            ),
+        )),
         None => Ok(None),
     }
 }
@@ -232,22 +255,25 @@ pub fn extract_list<T: FromValue>(
             .enumerate()
             .map(|(i, v)| {
                 T::from_value(v, allow_int_to_float).map_err(|msg| {
-                    KoiError::runtime(format!(
-                        "type mismatch for argument '{}'[{}]: {}",
-                        name, i, msg
-                    ))
+                    KoiError::argument(
+                        ArgTarget::Keyword(name.to_string()),
+                        format!("type mismatch for argument '{}'[{}]: {}", name, i, msg),
+                    )
                 })
             })
             .collect(),
-        Some(other) => Err(KoiError::runtime(format!(
-            "type mismatch for argument '{}': expected List, got {}",
-            name,
-            composite_type_name(other)
-        ))),
-        None => Err(KoiError::runtime(format!(
-            "missing required argument '{}'",
-            name
-        ))),
+        Some(other) => Err(KoiError::argument(
+            ArgTarget::Keyword(name.to_string()),
+            format!(
+                "type mismatch for argument '{}': expected List, got {}",
+                name,
+                composite_type_name(other)
+            ),
+        )),
+        None => Err(KoiError::argument(
+            ArgTarget::Command,
+            format!("missing required argument '{}'", name),
+        )),
     }
 }
 
@@ -274,24 +300,27 @@ pub fn extract_dict<T: FromValue>(
             let mut map = HashMap::with_capacity(entries.len());
             for (k, v) in entries {
                 let converted = T::from_value(v, allow_int_to_float).map_err(|msg| {
-                    KoiError::runtime(format!(
-                        "type mismatch for argument '{}'[{}]: {}",
-                        name, k, msg
-                    ))
+                    KoiError::argument(
+                        ArgTarget::Keyword(name.to_string()),
+                        format!("type mismatch for argument '{}'[{}]: {}", name, k, msg),
+                    )
                 })?;
                 map.insert(k.clone(), converted);
             }
             Ok(map)
         }
-        Some(other) => Err(KoiError::runtime(format!(
-            "type mismatch for argument '{}': expected Dict, got {}",
-            name,
-            composite_type_name(other)
-        ))),
-        None => Err(KoiError::runtime(format!(
-            "missing required argument '{}'",
-            name
-        ))),
+        Some(other) => Err(KoiError::argument(
+            ArgTarget::Keyword(name.to_string()),
+            format!(
+                "type mismatch for argument '{}': expected Dict, got {}",
+                name,
+                composite_type_name(other)
+            ),
+        )),
+        None => Err(KoiError::argument(
+            ArgTarget::Command,
+            format!("missing required argument '{}'", name),
+        )),
     }
 }
 
@@ -312,10 +341,12 @@ pub fn extract_composite(
     kwargs: &HashMap<String, CompositeValue>,
     name: &str,
 ) -> Result<CompositeValue> {
-    kwargs
-        .get(name)
-        .cloned()
-        .ok_or_else(|| KoiError::runtime(format!("missing required argument '{}'", name)))
+    kwargs.get(name).cloned().ok_or_else(|| {
+        KoiError::argument(
+            ArgTarget::Command,
+            format!("missing required argument '{}'", name),
+        )
+    })
 }
 
 /// Extract an optional [`CompositeValue`] from `kwargs[name]`.
@@ -339,12 +370,15 @@ pub fn extract_rest<T: FromValue>(
         .enumerate()
         .map(|(i, v)| {
             T::from_value(v, allow_int_to_float).map_err(|msg| {
-                KoiError::runtime(format!(
-                    "type mismatch for variadic argument '{}'[{}]: {}",
-                    name,
-                    start_idx + i,
-                    msg
-                ))
+                KoiError::argument(
+                    ArgTarget::Positional(start_idx + i),
+                    format!(
+                        "type mismatch for variadic argument '{}'[{}]: {}",
+                        name,
+                        start_idx + i,
+                        msg
+                    ),
+                )
             })
         })
         .collect()
@@ -353,12 +387,15 @@ pub fn extract_rest<T: FromValue>(
 /// Validate that no excess positional arguments were supplied.
 pub fn check_max_positional(cmd_name: &str, args: &[Value], max: usize) -> Result<()> {
     if args.len() > max {
-        return Err(KoiError::runtime(format!(
-            "command '{}' expects at most {} positional argument(s), got {}",
-            cmd_name,
-            max,
-            args.len()
-        )));
+        return Err(KoiError::argument(
+            ArgTarget::Positional(max),
+            format!(
+                "command '{}' expects at most {} positional argument(s), got {}",
+                cmd_name,
+                max,
+                args.len()
+            ),
+        ));
     }
     Ok(())
 }

@@ -1,7 +1,8 @@
 //! Source identification, resolution, and script execution unit types.
 
 use crate::error::{KoiError, Result};
-use koicore::command::Command;
+use koicore::AstCommand;
+use koicore::SourceLocation;
 use koicore::parser::{FileInputSource, Parser, TextInputSource};
 use std::collections::HashMap;
 use std::fmt;
@@ -113,21 +114,27 @@ pub struct CallFrameInfo {
     pub display_name: String,
     /// Currently executing command index, if any.
     pub position: Option<usize>,
+    /// Exact source file/line/column location of the current command, if available.
+    pub location: Option<SourceLocation>,
 }
 
 impl fmt::Display for CallFrameInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.position {
-            Some(pos) => write!(f, "{}@{}", self.display_name, pos),
-            None => write!(f, "{}", self.display_name),
+        if let Some(ref loc) = self.location {
+            write!(
+                f,
+                "{}:{}:{}",
+                self.display_name, loc.start.line, loc.start.column
+            )
+        } else if let Some(pos) = self.position {
+            write!(f, "{}@{}", self.display_name, pos)
+        } else {
+            write!(f, "{}", self.display_name)
         }
     }
 }
 
 /// Pluggable two-step source resolver.
-///
-/// Separating `resolve_id` from `open` lets cached units be reused without
-/// reopening files on disk.
 pub trait SourceResolver: Send + 'static {
     /// Resolve `target` relative to `current` into a canonical [`SourceId`].
     fn resolve_id(&self, target: &str, current: Option<&SourceId>) -> Result<SourceId>;
@@ -141,7 +148,6 @@ pub trait SourceResolver: Send + 'static {
 pub struct FileSourceResolver;
 
 impl FileSourceResolver {
-    /// Lexically normalize path components (`.`, `..`) without requiring the path to exist yet.
     fn normalize_path(path: &Path) -> PathBuf {
         let mut out = PathBuf::new();
         for comp in path.components() {
@@ -207,7 +213,7 @@ pub(crate) struct ScriptUnit {
     pub resolved_id: Option<SourceId>,
     pub display_name: String,
     pub parser: Option<Parser<Box<dyn TextInputSource>>>,
-    pub commands: Vec<Command>,
+    pub commands: Vec<AstCommand>,
     pub labels: HashMap<String, usize>,
     pub labels_scanned_up_to: usize,
     pub eof_reached: bool,
@@ -220,11 +226,13 @@ pub(crate) struct CallFrame {
     pub unit_id: SourceId,
     pub next_pos: usize,
     pub current_pos: Option<usize>,
+    pub current_location: Option<SourceLocation>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use koicore::{LineCol, Span};
     use std::fs;
     use tempfile::tempdir;
 
@@ -265,11 +273,25 @@ mod tests {
 
     #[test]
     fn test_call_frame_info_display() {
-        let info = CallFrameInfo {
+        let fallback = CallFrameInfo {
             source_id: SourceId::Named("main.koi".into()),
             display_name: "main.koi".into(),
             position: Some(4),
+            location: None,
         };
-        assert_eq!(info.to_string(), "main.koi@4");
+        assert_eq!(fallback.to_string(), "main.koi@4");
+
+        let with_loc = CallFrameInfo {
+            source_id: SourceId::Named("main.koi".into()),
+            display_name: "main.koi".into(),
+            position: Some(4),
+            location: Some(SourceLocation::new(
+                "main.koi",
+                Span::new(10, 15),
+                LineCol::new(12, 3),
+                LineCol::new(12, 8),
+            )),
+        };
+        assert_eq!(with_loc.to_string(), "main.koi:12:3");
     }
 }

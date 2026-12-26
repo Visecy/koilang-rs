@@ -11,6 +11,7 @@ use crate::source::{
     SourceTarget,
 };
 use crate::writer::Writer;
+use koicore::AstCommand;
 use koicore::command::{Command, CompositeValue, Parameter, Value};
 use koicore::parser::{Parser, ParserConfig, StringInputSource, TextInputSource};
 use koicore::writer::WriterConfig;
@@ -72,6 +73,9 @@ pub struct Runtime {
     /// Currently executing command (for context).
     current_command: Option<Command>,
 
+    /// Currently executing spanned AST command, when running from a parser source.
+    current_ast: Option<AstCommand>,
+
     /// Pluggable source resolver for logical paths/module identifiers.
     resolver: Box<dyn SourceResolver>,
 
@@ -106,6 +110,7 @@ impl Runtime {
             middleware: Vec::new(),
             parser_config: None,
             current_command: None,
+            current_ast: None,
             resolver: Box::new(FileSourceResolver),
             label_extractor: None,
             cache_enabled: false,
@@ -239,6 +244,7 @@ impl Runtime {
                     source_id: unit.resolved_id.clone().unwrap_or_else(|| unit.id.clone()),
                     display_name: unit.display_name.clone(),
                     position: frame.current_pos,
+                    location: frame.current_location.clone(),
                 })
             })
             .collect()
@@ -511,8 +517,8 @@ impl Runtime {
                 unit.eof_reached = true;
                 break;
             };
-            match parser.next_command() {
-                Ok(Some(cmd)) => unit.commands.push(cmd),
+            match parser.next_ast() {
+                Ok(Some(ast)) => unit.commands.push(ast),
                 Ok(None) => {
                     unit.eof_reached = true;
                     unit.parser = None;
@@ -541,7 +547,8 @@ impl Runtime {
         let mut pos = start_pos;
         loop {
             if pos < unit.commands.len() {
-                if strategy(&unit.commands[pos], pos) {
+                let cmd = unit.commands[pos].to_command();
+                if strategy(&cmd, pos) {
                     return Ok(Some(pos));
                 }
                 pos += 1;
@@ -553,10 +560,11 @@ impl Runtime {
                 return Ok(None);
             };
 
-            match parser.next_command() {
-                Ok(Some(cmd)) => {
-                    unit.commands.push(cmd);
-                    if strategy(&unit.commands[pos], pos) {
+            match parser.next_ast() {
+                Ok(Some(ast)) => {
+                    let cmd = ast.to_command();
+                    unit.commands.push(ast);
+                    if strategy(&cmd, pos) {
                         return Ok(Some(pos));
                     }
                     pos += 1;
@@ -609,7 +617,8 @@ impl Runtime {
                     while unit.labels_scanned_up_to < unit.commands.len() {
                         let idx = unit.labels_scanned_up_to;
                         unit.labels_scanned_up_to += 1;
-                        if let Some(found) = extractor(&unit.commands[idx]) {
+                        let cmd = unit.commands[idx].to_command();
+                        if let Some(found) = extractor(&cmd) {
                             unit.labels.entry(found.clone()).or_insert(idx);
                             if found == *label {
                                 return Ok(idx);
@@ -622,11 +631,12 @@ impl Runtime {
                             unit.eof_reached = true;
                             break;
                         };
-                        match parser.next_command() {
-                            Ok(Some(cmd)) => {
+                        match parser.next_ast() {
+                            Ok(Some(ast)) => {
                                 let idx = unit.commands.len();
+                                let cmd = ast.to_command();
                                 let found = extractor(&cmd);
-                                unit.commands.push(cmd);
+                                unit.commands.push(ast);
                                 unit.labels_scanned_up_to = idx + 1;
                                 if let Some(found_name) = found {
                                     unit.labels.entry(found_name.clone()).or_insert(idx);
@@ -841,12 +851,14 @@ impl Runtime {
                     unit_id,
                     next_pos: start_pos,
                     current_pos: None,
+                    current_location: None,
                 });
                 let loop_result = rt.trampoline_loop();
                 while let Some(frame) = rt.call_stack.pop() {
                     rt.cleanup_unit_if_unused(&frame.unit_id);
                 }
                 rt.current_command = None;
+                rt.current_ast = None;
                 loop_result
             }
             Err(err) => Err(err),
@@ -858,7 +870,7 @@ impl Runtime {
         while let Some(frame) = self.call_stack.last() {
             let (unit_id, next_pos) = (frame.unit_id.clone(), frame.next_pos);
 
-            let fetch_result: Result<Option<(Command, usize)>> = {
+            let fetch_result: Result<Option<(AstCommand, usize)>> = {
                 let unit = self
                     .units
                     .get_mut(&unit_id)
@@ -867,15 +879,15 @@ impl Runtime {
                 if self.cache_enabled && next_pos < unit.commands.len() {
                     Ok(Some((unit.commands[next_pos].clone(), next_pos)))
                 } else if let Some(parser) = unit.parser.as_mut() {
-                    match parser.next_command() {
-                        Ok(Some(cmd)) => {
+                    match parser.next_ast() {
+                        Ok(Some(ast)) => {
                             let exec_pos = if self.cache_enabled {
-                                unit.commands.push(cmd.clone());
+                                unit.commands.push(ast.clone());
                                 unit.commands.len() - 1
                             } else {
                                 next_pos
                             };
-                            Ok(Some((cmd, exec_pos)))
+                            Ok(Some((ast, exec_pos)))
                         }
                         Ok(None) => {
                             unit.eof_reached = true;
@@ -889,7 +901,7 @@ impl Runtime {
                 }
             };
 
-            let (cmd, exec_pos) = match fetch_result {
+            let (ast, exec_pos) = match fetch_result {
                 Ok(Some(pair)) => pair,
                 Ok(None) => {
                     if let Some(popped) = self.call_stack.pop() {
@@ -897,21 +909,25 @@ impl Runtime {
                     }
                     continue;
                 }
-                Err(e) => return Err(e.with_trace(self.call_stack())),
+                Err(e) => return Err(e.with_context(self.call_stack(), None)),
             };
 
+            let cmd = ast.to_command();
             if let Some(frame) = self.call_stack.last_mut() {
                 frame.current_pos = Some(exec_pos);
                 frame.next_pos = exec_pos + 1;
+                frame.current_location = Some(ast.location.clone());
             }
+            self.current_ast = Some(ast.clone());
 
-            match self.dispatch(&cmd) {
+            let dispatch_res = self.dispatch(&cmd);
+            match dispatch_res {
                 DispatchResult::Continue => {}
                 DispatchResult::Jump { target, entry } => {
                     let is_current = matches!(target, SourceTarget::Current);
                     let (target_unit_id, target_pos) = self
                         .resolve_target_and_entry(target, &entry)
-                        .map_err(|e| e.with_trace(self.call_stack()))?;
+                        .map_err(|e| e.with_context(self.call_stack(), Some(&ast)))?;
                     if is_current {
                         if let Some(frame) = self.call_stack.last_mut() {
                             frame.next_pos = target_pos;
@@ -924,6 +940,7 @@ impl Runtime {
                             unit_id: target_unit_id,
                             next_pos: target_pos,
                             current_pos: None,
+                            current_location: None,
                         });
                     }
                 }
@@ -936,11 +953,12 @@ impl Runtime {
                     }
                     let (target_unit_id, target_pos) = self
                         .resolve_target_and_entry(target, &entry)
-                        .map_err(|e| e.with_trace(self.call_stack()))?;
+                        .map_err(|e| e.with_context(self.call_stack(), Some(&ast)))?;
                     self.call_stack.push(CallFrame {
                         unit_id: target_unit_id,
                         next_pos: target_pos,
                         current_pos: None,
+                        current_location: None,
                     });
                 }
                 DispatchResult::Return => {
@@ -959,7 +977,7 @@ impl Runtime {
                         } else {
                             "probe_until"
                         })
-                        .with_trace(self.call_stack()));
+                        .with_context(self.call_stack(), Some(&ast)));
                     }
                     let current_unit_id = self
                         .call_stack
@@ -968,7 +986,7 @@ impl Runtime {
                         .ok_or_else(|| KoiError::runtime("No active call frame for probe"))?;
                     let matched = self
                         .probe_unit(&current_unit_id, exec_pos + 1, &mut *strategy)
-                        .map_err(|e| e.with_trace(self.call_stack()))?;
+                        .map_err(|e| e.with_context(self.call_stack(), Some(&ast)))?;
                     match matched {
                         Some(matched_pos) => {
                             if jump {
@@ -978,11 +996,11 @@ impl Runtime {
                                         "Jump target position {} cannot be negative",
                                         raw_target
                                     ))
-                                    .with_trace(self.call_stack()));
+                                    .with_context(self.call_stack(), Some(&ast)));
                                 }
                                 let target_pos = raw_target as usize;
                                 self.fill_unit_cache_to(&current_unit_id, target_pos)
-                                    .map_err(|e| e.with_trace(self.call_stack()))?;
+                                    .map_err(|e| e.with_context(self.call_stack(), Some(&ast)))?;
                                 let (len, eof) = {
                                     let u = self.units.get(&current_unit_id).unwrap();
                                     (u.commands.len(), u.eof_reached)
@@ -994,7 +1012,7 @@ impl Runtime {
                                         position: target_pos,
                                         len,
                                     }
-                                    .with_trace(self.call_stack()));
+                                    .with_context(self.call_stack(), Some(&ast)));
                                 }
                                 if let Some(frame) = self.call_stack.last_mut() {
                                     frame.next_pos = target_pos;
@@ -1006,12 +1024,14 @@ impl Runtime {
                                 return Err(KoiError::runtime(
                                     "Jump target not found: end of input",
                                 )
-                                .with_trace(self.call_stack()));
+                                .with_context(self.call_stack(), Some(&ast)));
                             }
                         }
                     }
                 }
-                DispatchResult::Error(e) => return Err(e.with_trace(self.call_stack())),
+                DispatchResult::Error(e) => {
+                    return Err(e.with_context(self.call_stack(), Some(&ast)));
+                }
             }
         }
 
@@ -1063,6 +1083,11 @@ impl Runtime {
     /// Get the currently executing command.
     pub fn current_command(&self) -> Option<&Command> {
         self.current_command.as_ref()
+    }
+
+    /// Get the currently executing spanned [`AstCommand`] (with exact byte spans & line/col), if available.
+    pub fn current_ast(&self) -> Option<&AstCommand> {
+        self.current_ast.as_ref()
     }
 
     /// Execute a command programmatically through the runtime's middleware and dispatch chain.
