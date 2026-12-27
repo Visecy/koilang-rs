@@ -1,7 +1,8 @@
 //! Source identification, resolution, and script execution unit types.
 
 use crate::error::{KoiError, Result};
-use koicore::command::Command;
+use koicore::AstCommand;
+use koicore::SourceLocation;
 use koicore::parser::{FileInputSource, Parser, TextInputSource};
 use std::collections::HashMap;
 use std::fmt;
@@ -44,23 +45,23 @@ pub enum SourceTarget {
     /// Direct input source bypassing [`SourceResolver`].
     Direct {
         /// Underlying text input source.
-        source: Box<dyn TextInputSource>,
+        source: Box<dyn TextInputSource + Send>,
         /// Optional display name for diagnostics.
         name: Option<String>,
     },
 }
 
 impl SourceTarget {
-    /// Wrap any `'static` [`TextInputSource`] as a direct target.
-    pub fn direct<S: TextInputSource + 'static>(source: S) -> Self {
+    /// Wrap any `Send + 'static` [`TextInputSource`] as a direct target.
+    pub fn direct<S: TextInputSource + Send + 'static>(source: S) -> Self {
         Self::Direct {
             source: Box::new(source),
             name: None,
         }
     }
 
-    /// Wrap any `'static` [`TextInputSource`] with an explicit display name.
-    pub fn direct_named<S: TextInputSource + 'static>(
+    /// Wrap any `Send + 'static` [`TextInputSource`] with an explicit display name.
+    pub fn direct_named<S: TextInputSource + Send + 'static>(
         source: S,
         name: impl Into<String>,
     ) -> Self {
@@ -116,27 +117,51 @@ pub struct CallFrameInfo {
     pub display_name: String,
     /// Currently executing command index, if any.
     pub position: Option<usize>,
+    /// Exact source file/line/column location of the current command, if available.
+    pub location: Option<SourceLocation>,
 }
 
 impl fmt::Display for CallFrameInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.position {
-            Some(pos) => write!(f, "{}@{}", self.display_name, pos),
-            None => write!(f, "{}", self.display_name),
+        if let Some(ref loc) = self.location {
+            write!(
+                f,
+                "{}:{}:{}",
+                self.display_name, loc.start.line, loc.start.column
+            )
+        } else if let Some(pos) = self.position {
+            write!(f, "{}@{}", self.display_name, pos)
+        } else {
+            write!(f, "{}", self.display_name)
         }
     }
 }
 
+/// Serializable snapshot of a single execution frame on the script call stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FrameSnapshot {
+    /// Canonical source identifier (must be resolvable via [`SourceResolver`]).
+    pub source_id: String,
+    /// Command index where execution will resume.
+    pub next_pos: usize,
+}
+
+/// Lightweight, serializable snapshot of an active script call stack for save/load resumption.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ExecutionSnapshot {
+    /// Ordered call frames from outermost (index 0) to innermost (top of stack).
+    pub frames: Vec<FrameSnapshot>,
+}
+
 /// Pluggable two-step source resolver.
-///
-/// Separating `resolve_id` from `open` lets cached units be reused without
-/// reopening files on disk.
 pub trait SourceResolver: Send + 'static {
     /// Resolve `target` relative to `current` into a canonical [`SourceId`].
     fn resolve_id(&self, target: &str, current: Option<&SourceId>) -> Result<SourceId>;
 
     /// Open a [`TextInputSource`] for the given resolved [`SourceId`].
-    fn open(&self, id: &SourceId) -> Result<Box<dyn TextInputSource>>;
+    fn open(&self, id: &SourceId) -> Result<Box<dyn TextInputSource + Send>>;
 }
 
 /// Default local filesystem resolver supporting relative paths.
@@ -144,7 +169,6 @@ pub trait SourceResolver: Send + 'static {
 pub struct FileSourceResolver;
 
 impl FileSourceResolver {
-    /// Lexically normalize path components (`.`, `..`) without requiring the path to exist yet.
     fn normalize_path(path: &Path) -> PathBuf {
         let mut out = PathBuf::new();
         for comp in path.components() {
@@ -153,8 +177,7 @@ impl FileSourceResolver {
                 Component::ParentDir => {
                     if !matches!(
                         out.components().next_back(),
-                        None
-                            | Some(Component::RootDir)
+                        None | Some(Component::RootDir)
                             | Some(Component::Prefix(_))
                             | Some(Component::ParentDir)
                     ) {
@@ -193,7 +216,7 @@ impl SourceResolver for FileSourceResolver {
         Ok(SourceId::Named(normalized.to_string_lossy().into_owned()))
     }
 
-    fn open(&self, id: &SourceId) -> Result<Box<dyn TextInputSource>> {
+    fn open(&self, id: &SourceId) -> Result<Box<dyn TextInputSource + Send>> {
         let path = id.as_str().ok_or_else(|| {
             KoiError::runtime(format!(
                 "FileSourceResolver cannot open anonymous source {}",
@@ -210,8 +233,8 @@ pub(crate) struct ScriptUnit {
     pub id: SourceId,
     pub resolved_id: Option<SourceId>,
     pub display_name: String,
-    pub parser: Option<Parser<Box<dyn TextInputSource>>>,
-    pub commands: Vec<Command>,
+    pub parser: Option<Parser<Box<dyn TextInputSource + Send>>>,
+    pub commands: Vec<AstCommand>,
     pub labels: HashMap<String, usize>,
     pub labels_scanned_up_to: usize,
     pub eof_reached: bool,
@@ -224,11 +247,13 @@ pub(crate) struct CallFrame {
     pub unit_id: SourceId,
     pub next_pos: usize,
     pub current_pos: Option<usize>,
+    pub current_location: Option<SourceLocation>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use koicore::{LineCol, Span};
     use std::fs;
     use tempfile::tempdir;
 
@@ -269,11 +294,25 @@ mod tests {
 
     #[test]
     fn test_call_frame_info_display() {
-        let info = CallFrameInfo {
+        let fallback = CallFrameInfo {
             source_id: SourceId::Named("main.koi".into()),
             display_name: "main.koi".into(),
             position: Some(4),
+            location: None,
         };
-        assert_eq!(info.to_string(), "main.koi@4");
+        assert_eq!(fallback.to_string(), "main.koi@4");
+
+        let with_loc = CallFrameInfo {
+            source_id: SourceId::Named("main.koi".into()),
+            display_name: "main.koi".into(),
+            position: Some(4),
+            location: Some(SourceLocation::new(
+                "main.koi",
+                Span::new(10, 15),
+                LineCol::new(12, 3),
+                LineCol::new(12, 8),
+            )),
+        };
+        assert_eq!(with_loc.to_string(), "main.koi:12:3");
     }
 }

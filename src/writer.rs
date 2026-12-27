@@ -1,8 +1,8 @@
 //! Writer for programmatic KoiLang generation.
 //!
 //! This module provides the [`Writer`] struct which allows programmatic
-//! generation of KoiLang scripts with support for formatting options and
-//! indentation management.
+//! generation of KoiLang scripts with support for formatting options,
+//! scoped option overrides, parameter-level formatting, and indentation management.
 //!
 //! # Examples
 //!
@@ -18,15 +18,12 @@
 //! ```
 
 use crate::error::{KoiError, Result};
-use koicore::command::{Command, Parameter, Value};
-use koicore::writer::{FormatterOptions, Writer as CoreWriter, WriterConfig};
+use koicore::command::{Command, CompositeValue, Parameter, Value};
+use koicore::writer::{FormatterOptions, ParamFormatSelector, Writer as CoreWriter, WriterConfig};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 /// Writer for generating KoiLang output.
-///
-/// The writer provides methods to generate KoiLang commands, text content,
-/// and annotations with support for formatting options and indentation.
 ///
 /// # Examples
 ///
@@ -42,7 +39,7 @@ use std::io::Write;
 /// drop(writer);
 ///
 /// let output = String::from_utf8(buffer).unwrap();
-/// println!("{}", output);
+/// assert!(output.contains("#character"));
 /// ```
 pub struct Writer<W: Write> {
     /// The underlying koicore writer.
@@ -54,22 +51,18 @@ pub struct Writer<W: Write> {
 
 /// Proxy for writing with temporary formatting options.
 ///
-/// This allows applying formatting options to a specific set of commands
-/// or all commands written through the proxy.
-///
 /// # Examples
-    ///
-    /// ```rust
-    /// use koilang::Writer;
-    /// use koicore::writer::FormatterOptions;
-    /// use std::collections::HashMap;
-    ///
-    /// let mut buffer = Vec::new();
-    /// let mut writer = Writer::new(&mut buffer, None).unwrap();
-    ///
-    /// let opts = FormatterOptions::default();
-    /// writer.with_options(opts, None).command("test", &[], &HashMap::new()).unwrap();
-    /// ```
+///
+/// ```rust
+/// use koilang::{FormatterOptions, Writer};
+/// use std::collections::HashMap;
+///
+/// let mut buffer = Vec::new();
+/// let mut writer = Writer::new(&mut buffer, None).unwrap();
+///
+/// let opts = FormatterOptions::default();
+/// writer.with_options(opts, None).command("test", &[], &HashMap::new()).unwrap();
+/// ```
 pub struct OptionsProxy<'a, W: Write> {
     writer: &'a mut Writer<W>,
     options: FormatterOptions,
@@ -78,15 +71,6 @@ pub struct OptionsProxy<'a, W: Write> {
 
 impl<W: Write> Writer<W> {
     /// Create a new writer.
-    ///
-    /// # Arguments
-    ///
-    /// * `writer` - The output writer
-    /// * `config` - Optional writer configuration
-    ///
-    /// # Returns
-    ///
-    /// Returns `Ok(Writer)` on success, or an error if creation fails.
     ///
     /// # Examples
     ///
@@ -106,26 +90,19 @@ impl<W: Write> Writer<W> {
         })
     }
 
-    /// Flush the writer and ensure all output is written.
-    ///
-    /// # Returns
-    ///
-    /// Returns `Ok(())` on success, or an error if flushing fails.
+    /// Flush the underlying writer.
     pub fn flush(&mut self) -> Result<()> {
-        // Note: koicore::Writer doesn't expose the underlying writer
-        // This is a no-op for now
-        Ok(())
+        self.core_writer
+            .as_mut()
+            .flush()
+            .map_err(|e| KoiError::runtime(format!("Failed to flush writer: {}", e)))
     }
 
     /// Write a newline.
-    ///
-    /// # Returns
-    ///
-    /// Returns `Ok(())` on success, or an error if writing fails.
     pub fn newline(&mut self) -> Result<()> {
-        self.core_writer.newline().map_err(|e| {
-            KoiError::runtime(format!("Failed to write newline: {}", e))
-        })
+        self.core_writer
+            .newline()
+            .map_err(|e| KoiError::runtime(format!("Failed to write newline: {}", e)))
     }
 
     /// Increase the indentation level.
@@ -138,18 +115,12 @@ impl<W: Write> Writer<W> {
         self.core_writer.dec_indent();
     }
 
-    /// Execute a function with increased indentation.
-    ///
-    /// The indentation is increased before calling the function and
-    /// decreased after the function returns.
-    ///
-    /// # Arguments
-    ///
-    /// * `f` - The function to execute
-    ///
-    /// # Returns
-    ///
-    /// Returns the result of the function.
+    /// Get the current indentation level.
+    pub fn get_indent(&self) -> usize {
+        self.core_writer.get_indent()
+    }
+
+    /// Execute a closure with increased indentation, restoring indentation afterward.
     ///
     /// # Examples
     ///
@@ -174,22 +145,32 @@ impl<W: Write> Writer<W> {
         result
     }
 
-    /// Create a proxy for writing with temporary formatting options.
+    /// Execute a closure with temporary formatting options pushed onto `options_stack`.
     ///
-    /// # Arguments
-    ///
-    /// * `options` - The formatting options to apply
-    /// * `target_commands` - Optional list of command names to apply options to
-    ///
-    /// # Returns
-    ///
-    /// Returns an `OptionsProxy` for writing with the specified options.
+    /// Options apply to all commands matching `target_commands` (or all commands when `None`)
+    /// until the closure returns.
+    pub fn options_scope<F, R>(
+        &mut self,
+        options: FormatterOptions,
+        target_commands: Option<Vec<String>>,
+        f: F,
+    ) -> R
+    where
+        F: FnOnce(&mut Self) -> R,
+    {
+        let targets = target_commands.map(|v| v.into_iter().collect());
+        self.options_stack.push((options, targets));
+        let result = f(self);
+        self.options_stack.pop();
+        result
+    }
+
+    /// Create a proxy for writing individual commands with temporary formatting options.
     ///
     /// # Examples
     ///
     /// ```rust
-    /// use koilang::Writer;
-    /// use koicore::writer::FormatterOptions;
+    /// use koilang::{FormatterOptions, Writer};
     /// use std::collections::HashMap;
     ///
     /// let mut buffer = Vec::new();
@@ -213,51 +194,35 @@ impl<W: Write> Writer<W> {
         }
     }
 
-    /// Write a command.
-    ///
-    /// # Arguments
-    ///
-    /// * `command` - The command to write
-    ///
-    /// # Returns
-    ///
-    /// Returns `Ok(())` on success, or an error if writing fails.
-    pub fn write_command(&mut self, command: &Command) -> Result<()> {
-        // Check if there are active options for this command
-        let active_options = self.options_stack.iter().rev().find_map(|(opts, targets)| {
-            if targets.is_none() || targets.as_ref().unwrap().contains(command.name()) {
+    fn active_options_for(&self, cmd_name: &str) -> Option<FormatterOptions> {
+        self.options_stack.iter().rev().find_map(|(opts, targets)| {
+            if targets.as_ref().is_none_or(|t| t.contains(cmd_name)) {
                 Some(opts.clone())
             } else {
                 None
             }
-        });
-
-        if let Some(opts) = active_options {
-            self.core_writer
-                .write_command_with_options(command, Some(&opts), None)
-                .map_err(|e| {
-                    KoiError::runtime(format!("Failed to write command: {}", e))
-                })?;
-        } else {
-            self.core_writer.write_command(command).map_err(|e| {
-                KoiError::runtime(format!("Failed to write command: {}", e))
-            })?;
-        }
-
-        Ok(())
+        })
     }
 
-    /// Write a command with name and arguments.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The command name
-    /// * `args` - Positional arguments
-    /// * `kwargs` - Named arguments
-    ///
-    /// # Returns
-    ///
-    /// Returns `Ok(())` on success, or an error if writing fails.
+    /// Write a command using active scoped options or default config.
+    pub fn write_command(&mut self, command: &Command) -> Result<()> {
+        let active_options = self.active_options_for(command.name());
+        self.write_command_with_options(command, active_options.as_ref(), None)
+    }
+
+    /// Write a command with explicit command-level and/or parameter-level formatting options.
+    pub fn write_command_with_options(
+        &mut self,
+        command: &Command,
+        options: Option<&FormatterOptions>,
+        param_options: Option<&HashMap<ParamFormatSelector, &FormatterOptions>>,
+    ) -> Result<()> {
+        self.core_writer
+            .write_command_with_options(command, options, param_options)
+            .map_err(|e| KoiError::runtime(format!("Failed to write command: {}", e)))
+    }
+
+    /// Write a command with positional and named/composite arguments.
     ///
     /// # Examples
     ///
@@ -274,7 +239,7 @@ impl<W: Write> Writer<W> {
         &mut self,
         name: &str,
         args: &[Value],
-        kwargs: &HashMap<String, Value>,
+        kwargs: &HashMap<String, CompositeValue>,
     ) -> Result<()> {
         let params = build_params(args, kwargs);
         let cmd = Command::new(name, params);
@@ -282,14 +247,6 @@ impl<W: Write> Writer<W> {
     }
 
     /// Write text content.
-    ///
-    /// # Arguments
-    ///
-    /// * `content` - The text content
-    ///
-    /// # Returns
-    ///
-    /// Returns `Ok(())` on success, or an error if writing fails.
     ///
     /// # Examples
     ///
@@ -307,14 +264,6 @@ impl<W: Write> Writer<W> {
     }
 
     /// Write an annotation.
-    ///
-    /// # Arguments
-    ///
-    /// * `content` - The annotation content
-    ///
-    /// # Returns
-    ///
-    /// Returns `Ok(())` on success, or an error if writing fails.
     ///
     /// # Examples
     ///
@@ -334,31 +283,19 @@ impl<W: Write> Writer<W> {
 
 impl<'a, W: Write> OptionsProxy<'a, W> {
     /// Write a command with the temporary formatting options.
-    ///
-    /// # Arguments
-    ///
-    /// * `name` - The command name
-    /// * `args` - Positional arguments
-    /// * `kwargs` - Named arguments
-    ///
-    /// # Returns
-    ///
-    /// Returns `Ok(())` on success, or an error if writing fails.
     pub fn command(
         &mut self,
         name: &str,
         args: &[Value],
-        kwargs: &HashMap<String, Value>,
+        kwargs: &HashMap<String, CompositeValue>,
     ) -> Result<()> {
-        if self.targets.is_none() || self.targets.as_ref().unwrap().contains(name) {
+        if self.targets.as_ref().is_none_or(|t| t.contains(name)) {
             let params = build_params(args, kwargs);
             let cmd = Command::new(name, params);
             self.writer
                 .core_writer
                 .write_command_with_options(&cmd, Some(&self.options), None)
-                .map_err(|e| {
-                    KoiError::runtime(format!("Failed to write command: {}", e))
-                })?;
+                .map_err(|e| KoiError::runtime(format!("Failed to write command: {}", e)))?;
         } else {
             self.writer.command(name, args, kwargs)?;
         }
@@ -366,57 +303,38 @@ impl<'a, W: Write> OptionsProxy<'a, W> {
     }
 
     /// Write text content with the temporary formatting options.
-    ///
-    /// # Arguments
-    ///
-    /// * `content` - The text content
-    ///
-    /// # Returns
-    ///
-    /// Returns `Ok(())` on success, or an error if writing fails.
     pub fn text(&mut self, content: &str) -> Result<()> {
         let cmd = Command::new_text(content);
         self.writer
             .core_writer
             .write_command_with_options(&cmd, Some(&self.options), None)
-            .map_err(|e| {
-                KoiError::runtime(format!("Failed to write text: {}", e))
-            })
+            .map_err(|e| KoiError::runtime(format!("Failed to write text: {}", e)))
     }
 
     /// Write an annotation with the temporary formatting options.
-    ///
-    /// # Arguments
-    ///
-    /// * `content` - The annotation content
-    ///
-    /// # Returns
-    ///
-    /// Returns `Ok(())` on success, or an error if writing fails.
     pub fn annotation(&mut self, content: &str) -> Result<()> {
         let cmd = Command::new_annotation(content);
         self.writer
             .core_writer
             .write_command_with_options(&cmd, Some(&self.options), None)
-            .map_err(|e| {
-                KoiError::runtime(format!("Failed to write annotation: {}", e))
-            })
+            .map_err(|e| KoiError::runtime(format!("Failed to write annotation: {}", e)))
     }
 }
 
 impl<W: Write> Drop for Writer<W> {
     fn drop(&mut self) {
-        // Attempt to flush the writer on drop, ignoring errors
         let _ = self.flush();
     }
 }
 
-/// Build parameters from positional and named arguments.
-fn build_params(args: &[Value], kwargs: &HashMap<String, Value>) -> Vec<Parameter> {
+/// Build parameters from positional and named/composite arguments.
+fn build_params(args: &[Value], kwargs: &HashMap<String, CompositeValue>) -> Vec<Parameter> {
     let mut params: Vec<Parameter> = args.iter().cloned().map(Parameter::from).collect();
 
-    for (k, v) in kwargs {
-        params.push(Parameter::from((k.as_str(), v.clone())));
+    let mut keys: Vec<&String> = kwargs.keys().collect();
+    keys.sort();
+    for k in keys {
+        params.push(Parameter::Composite(k.clone(), kwargs[k].clone()));
     }
 
     params
@@ -425,12 +343,111 @@ fn build_params(args: &[Value], kwargs: &HashMap<String, Value>) -> Vec<Paramete
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
 
-    #[test]
-    fn test_writer_new() {
-        let mut buffer = Vec::new();
-        let writer = Writer::new(&mut buffer, None);
-        assert!(writer.is_ok());
+    struct FlushSpy {
+        buf: Vec<u8>,
+        flushes: Arc<Mutex<usize>>,
     }
 
+    impl Write for FlushSpy {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            *self.flushes.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_writer_new_and_indent() {
+        let mut buffer = Vec::new();
+        let mut writer = Writer::new(&mut buffer, None).unwrap();
+        assert_eq!(writer.get_indent(), 0);
+        writer.indent_scope(|w| {
+            assert_eq!(w.get_indent(), 1);
+            w.command("inner", &[], &HashMap::new()).unwrap();
+        });
+        assert_eq!(writer.get_indent(), 0);
+        drop(writer);
+        let out = String::from_utf8(buffer).unwrap();
+        assert_eq!(out, "    #inner\n");
+    }
+
+    #[test]
+    fn test_writer_flush_delegates() {
+        let flushes = Arc::new(Mutex::new(0));
+        let spy = FlushSpy {
+            buf: Vec::new(),
+            flushes: flushes.clone(),
+        };
+        let mut writer = Writer::new(spy, None).unwrap();
+        writer.text("hi").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(*flushes.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn test_writer_options_scope_and_composite_kwargs() {
+        let mut buffer = Vec::new();
+        let mut writer = Writer::new(&mut buffer, None).unwrap();
+
+        let opts = FormatterOptions {
+            force_quotes_for_vars: true,
+            ..Default::default()
+        };
+
+        writer.options_scope(opts, Some(vec!["quoted".into()]), |w| {
+            w.command("quoted", &["Alice".into()], &HashMap::new())
+                .unwrap();
+            w.command("plain", &["Alice".into()], &HashMap::new())
+                .unwrap();
+        });
+
+        let mut kwargs = HashMap::new();
+        kwargs.insert(
+            "tags".to_string(),
+            CompositeValue::List(vec!["a".into(), "b".into()]),
+        );
+        kwargs.insert(
+            "meta".to_string(),
+            CompositeValue::Dict(vec![("hp".into(), 10i64.into())]),
+        );
+        writer.command("actor", &["Hero".into()], &kwargs).unwrap();
+        drop(writer);
+
+        let out = String::from_utf8(buffer).unwrap();
+        assert!(out.contains("#quoted \"Alice\"\n"), "got: {out}");
+        assert!(out.contains("#plain Alice\n"), "got: {out}");
+        assert!(out.contains("tags(a, b)"), "got: {out}");
+        assert!(out.contains("meta(hp: 10)"), "got: {out}");
+    }
+
+    #[test]
+    fn test_writer_param_options() {
+        let mut buffer = Vec::new();
+        let mut writer = Writer::new(&mut buffer, None).unwrap();
+        let cmd = Command::new(
+            "fmt",
+            vec![Parameter::from("Alice"), Parameter::from("Bob")],
+        );
+        let quoted = FormatterOptions {
+            force_quotes_for_vars: true,
+            ..Default::default()
+        };
+        let mut param_opts = HashMap::new();
+        param_opts.insert(ParamFormatSelector::Position(1), &quoted);
+
+        writer
+            .write_command_with_options(&cmd, None, Some(&param_opts))
+            .unwrap();
+        drop(writer);
+
+        let out = String::from_utf8(buffer).unwrap();
+        assert_eq!(out, "#fmt Alice \"Bob\"\n");
+    }
 }

@@ -1,8 +1,8 @@
 use koicore::command::Parameter;
 use koicore::parser::StringInputSource;
 use koilang::{
-    command, command_handler, Command, DispatchResult, EntryPoint, KoiError, Result, Runtime,
-    SourceId, SourceResolver, SourceTarget, TextInputSource, Value,
+    Command, DispatchResult, EntryPoint, KoiError, Result, Runtime, SourceId, SourceResolver,
+    SourceTarget, TextInputSource, Value, command, command_handler,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -11,13 +11,21 @@ use tempfile::tempdir;
 
 /// Helper label extractor: `#label "name"` -> `Some("name")`.
 fn label_extractor(cmd: &Command) -> Option<String> {
-    if cmd.name() == "label" {
-        if let Some(Parameter::Basic(Value::String(s))) = cmd.params().first() {
-            return Some(s.clone());
-        }
+    if cmd.name() == "label"
+        && let Some(Parameter::Basic(Value::String(s))) = cmd.params().first()
+    {
+        return Some(s.clone());
     }
     None
 }
+
+type ScriptEnvHandles = (
+    ScriptEnv,
+    Arc<Mutex<Vec<String>>>,
+    Arc<Mutex<i64>>,
+    Arc<Mutex<usize>>,
+    Arc<Mutex<usize>>,
+);
 
 struct ScriptEnv {
     log: Arc<Mutex<Vec<String>>>,
@@ -27,13 +35,7 @@ struct ScriptEnv {
 }
 
 impl ScriptEnv {
-    fn new() -> (
-        Self,
-        Arc<Mutex<Vec<String>>>,
-        Arc<Mutex<i64>>,
-        Arc<Mutex<usize>>,
-        Arc<Mutex<usize>>,
-    ) {
+    fn new() -> ScriptEnvHandles {
         let log = Arc::new(Mutex::new(Vec::new()));
         let counter = Arc::new(Mutex::new(0));
         let starts = Arc::new(Mutex::new(0));
@@ -207,7 +209,7 @@ impl SourceResolver for CountingMemoryResolver {
         Ok(SourceId::Named(target.to_string()))
     }
 
-    fn open(&self, id: &SourceId) -> Result<Box<dyn TextInputSource>> {
+    fn open(&self, id: &SourceId) -> Result<Box<dyn TextInputSource + Send>> {
         let key = id
             .as_str()
             .ok_or_else(|| KoiError::source_resolve(id.to_string(), "anonymous id"))?;
@@ -249,10 +251,7 @@ fn test_streaming_nested_include_and_relative_paths() {
     assert!(!rt.is_cache_enabled());
 
     rt.execute_file(dir.path().join("a.koi")).unwrap();
-    assert_eq!(
-        *log.lock().unwrap(),
-        vec!["a1", "b1", "c1", "b2", "a2"]
-    );
+    assert_eq!(*log.lock().unwrap(), vec!["a1", "b1", "c1", "b2", "a2"]);
 }
 
 #[test]
@@ -283,7 +282,11 @@ fn test_streaming_switch_does_not_grow_call_stack() {
     let mut files = HashMap::new();
     for i in 0..20 {
         let content = if i < 19 {
-            format!("#emit \"f{}\"\n#switch_file \"f{}.koi\"\n#emit \"dead\"\n", i, i + 1)
+            format!(
+                "#emit \"f{}\"\n#switch_file \"f{}.koi\"\n#emit \"dead\"\n",
+                i,
+                i + 1
+            )
         } else {
             format!("#emit \"f{}\"\n", i)
         };
@@ -473,7 +476,10 @@ fn test_error_traces_and_atomic_failures() {
             "#goto_file \"target.koi\" \"nope\"\n".into(),
         ),
         ("target.koi".into(), "#emit \"only\"\n".into()),
-        ("bad_pos_main.koi".into(), "#call_pos \"target.koi\" 99\n".into()),
+        (
+            "bad_pos_main.koi".into(),
+            "#call_pos \"target.koi\" 99\n".into(),
+        ),
     ]);
     let (resolver, _) = CountingMemoryResolver::new(files);
 
@@ -504,7 +510,10 @@ fn test_error_traces_and_atomic_failures() {
     let err = rt.execute_file("bad_pos_main.koi").unwrap_err();
     assert!(matches!(
         err.root_cause(),
-        KoiError::PositionOutOfBounds { position: 99, len: 1 }
+        KoiError::PositionOutOfBounds {
+            position: 99,
+            len: 1
+        }
     ));
 }
 
