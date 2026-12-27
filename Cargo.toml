@@ -8,7 +8,7 @@ default = []
 serde = ["dep:serde", "koicore/serde"]
 
 [dependencies]
-koicore = { path = "../koicore", version = "0.3.0" }
+koicore = "0.3.0"
 thiserror = "1.0"
 koilang-macros = { path = "koilang-macros" }
 serde = { version = "1.0", features = ["derive"], optional = true }
