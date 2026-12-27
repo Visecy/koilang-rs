@@ -116,11 +116,14 @@ pub mod __private {
 }
 
 // Public exports
-pub use error::{ArgTarget, DispatchResult, KoiError, ProbeStrategy, Result};
-pub use handler::CommandHandler;
-pub use runtime::{CommandBuilder, MiddlewareFn, Next, Runtime};
+pub use error::{
+    ArgTarget, DispatchResult, KoiError, ProbeStrategy, Result, StepOutcome, YieldValue,
+};
+pub use handler::{AsyncCommandHandler, BoxFuture, CommandHandler};
+pub use runtime::{AsyncMiddlewareFn, AsyncNext, CommandBuilder, MiddlewareFn, Next, Runtime};
 pub use source::{
-    CallFrameInfo, EntryPoint, FileSourceResolver, SourceId, SourceResolver, SourceTarget,
+    CallFrameInfo, EntryPoint, ExecutionSnapshot, FileSourceResolver, FrameSnapshot, SourceId,
+    SourceResolver, SourceTarget,
 };
 pub use writer::{OptionsProxy, Writer};
 

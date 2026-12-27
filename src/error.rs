@@ -2,12 +2,96 @@
 
 use crate::source::{CallFrameInfo, EntryPoint, SourceTarget};
 use koicore::{AstCommand, Command, Diagnostic, DiagnosticLabel};
+use std::any::Any;
 use std::fmt;
 use std::io;
 use thiserror::Error;
 
 /// Predicate type used by [`DispatchResult::Probe`].
-pub type ProbeStrategy = Box<dyn FnMut(&Command, usize) -> bool>;
+pub type ProbeStrategy = Box<dyn FnMut(&Command, usize) -> bool + Send>;
+
+/// Type-erased, `Send` payload passed out when a handler yields control back to the caller,
+/// or passed back into the runtime via `resume_with`.
+pub struct YieldValue(Box<dyn Any + Send>);
+
+impl YieldValue {
+    /// Wrap any `Send + 'static` value as a [`YieldValue`].
+    pub fn new<T: Send + 'static>(value: T) -> Self {
+        Self(Box::new(value))
+    }
+
+    /// Create an empty (`()`) yield payload.
+    pub fn empty() -> Self {
+        Self(Box::new(()))
+    }
+
+    /// Return `true` if this yield payload holds the unit `()` value.
+    pub fn is_empty(&self) -> bool {
+        self.0.is::<()>()
+    }
+
+    /// Attempt to downcast by value into `T`.
+    pub fn downcast<T: 'static>(self) -> std::result::Result<T, Self> {
+        self.0.downcast::<T>().map(|b| *b).map_err(Self)
+    }
+
+    /// Attempt to borrow the underlying value as `&T`.
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.0.downcast_ref::<T>()
+    }
+}
+
+impl Default for YieldValue {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl fmt::Debug for YieldValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_empty() {
+            write!(f, "YieldValue(())")
+        } else {
+            write!(f, "YieldValue(..)")
+        }
+    }
+}
+
+/// Outcome of advancing a [`Runtime`](crate::Runtime) by one step or running until yield.
+#[derive(Debug)]
+pub enum StepOutcome {
+    /// Executed one command (including any control-flow transition); more commands may remain.
+    Stepped,
+    /// Execution suspended because a handler returned [`DispatchResult::Yield`].
+    Yielded(YieldValue),
+    /// Execution reached the end of the call stack and closed its lifecycle session.
+    Finished,
+}
+
+impl StepOutcome {
+    /// Return `true` if the outcome is [`StepOutcome::Stepped`].
+    pub fn is_stepped(&self) -> bool {
+        matches!(self, Self::Stepped)
+    }
+
+    /// Return `true` if the outcome is [`StepOutcome::Yielded`].
+    pub fn is_yielded(&self) -> bool {
+        matches!(self, Self::Yielded(_))
+    }
+
+    /// Return `true` if the outcome is [`StepOutcome::Finished`].
+    pub fn is_finished(&self) -> bool {
+        matches!(self, Self::Finished)
+    }
+
+    /// Consume the outcome and return the yielded payload if [`StepOutcome::Yielded`].
+    pub fn into_yielded(self) -> Option<YieldValue> {
+        match self {
+            Self::Yielded(v) => Some(v),
+            _ => None,
+        }
+    }
+}
 
 /// Identifies which part of a command caused an argument error for span highlighting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +243,8 @@ pub enum DispatchResult<E = KoiError> {
     },
     /// Return early from the current execution frame.
     Return,
+    /// Suspend execution and hand control (plus an optional payload) back to the caller.
+    Yield(YieldValue),
     /// Scan forward in the current unit's cache/parser.
     Probe {
         /// Predicate matching the target command.
@@ -179,6 +265,7 @@ impl<E: fmt::Debug> fmt::Debug for DispatchResult<E> {
             Self::Jump { entry, .. } => write!(f, "DispatchResult::Jump({:?})", entry),
             Self::Call { entry, .. } => write!(f, "DispatchResult::Call({:?})", entry),
             Self::Return => write!(f, "DispatchResult::Return"),
+            Self::Yield(v) => write!(f, "DispatchResult::Yield({:?})", v),
             Self::Probe { offset, jump, .. } => {
                 write!(
                     f,

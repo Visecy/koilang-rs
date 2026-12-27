@@ -4,11 +4,11 @@
 //! including safe environment stack management, middleware interception, per-source unit caching,
 //! and unified single-file / multi-file control flow (`call`, `jump`, `ret`, `probe`).
 
-use crate::error::{DispatchResult, KoiError, Result};
-use crate::handler::CommandHandler;
+use crate::error::{DispatchResult, KoiError, Result, StepOutcome, YieldValue};
+use crate::handler::{AsyncCommandHandler, BoxFuture, CommandHandler};
 use crate::source::{
-    CallFrame, CallFrameInfo, EntryPoint, FileSourceResolver, ScriptUnit, SourceId, SourceResolver,
-    SourceTarget,
+    CallFrame, CallFrameInfo, EntryPoint, ExecutionSnapshot, FileSourceResolver, FrameSnapshot,
+    ScriptUnit, SourceId, SourceResolver, SourceTarget,
 };
 use crate::writer::Writer;
 use koicore::AstCommand;
@@ -20,30 +20,85 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Continuation handle passed to middleware functions to invoke the remainder of the chain.
+#[derive(Clone)]
+enum MiddlewareEntry {
+    Sync(Arc<MiddlewareFn>),
+    Async(Arc<AsyncMiddlewareFn>),
+}
+
+/// Continuation handle passed to synchronous middleware functions to invoke the remainder of the chain.
 pub struct Next<'a> {
-    middlewares: &'a [Arc<MiddlewareFn>],
+    middlewares: &'a [MiddlewareEntry],
     index: usize,
 }
 
 impl<'a> Next<'a> {
     /// Invoke the next middleware in the chain, or dispatch the command to the environment stack.
     pub fn run(self, runtime: &mut Runtime, cmd: &Command) -> DispatchResult {
-        if let Some(mw) = self.middlewares.get(self.index) {
-            let next = Next {
-                middlewares: self.middlewares,
-                index: self.index + 1,
-            };
-            mw(runtime, cmd, next)
-        } else {
-            runtime.execute_command_internal(cmd)
+        match self.middlewares.get(self.index) {
+            Some(MiddlewareEntry::Sync(mw)) => {
+                let next = Next {
+                    middlewares: self.middlewares,
+                    index: self.index + 1,
+                };
+                mw(runtime, cmd, next)
+            }
+            Some(MiddlewareEntry::Async(_)) => DispatchResult::Error(KoiError::runtime(
+                "Async middleware cannot run in synchronous mode; use execute_async() / step_async()",
+            )),
+            None => runtime.execute_command_internal(cmd),
         }
     }
 }
 
-/// Type alias for middleware functions intercepting command dispatch.
+/// Continuation handle passed to asynchronous middleware functions to invoke the remainder of the chain.
+pub struct AsyncNext<'a> {
+    middlewares: &'a [MiddlewareEntry],
+    index: usize,
+}
+
+impl<'a> AsyncNext<'a> {
+    /// Invoke the next middleware in the chain, or dispatch the command asynchronously
+    /// to the environment stack (supporting both sync and async handlers).
+    pub fn run<'b>(
+        self,
+        runtime: &'b mut Runtime,
+        cmd: &'b Command,
+    ) -> BoxFuture<'b, DispatchResult>
+    where
+        'a: 'b,
+    {
+        Box::pin(async move {
+            match self.middlewares.get(self.index) {
+                Some(MiddlewareEntry::Async(mw)) => {
+                    let next = AsyncNext {
+                        middlewares: self.middlewares,
+                        index: self.index + 1,
+                    };
+                    mw(runtime, cmd, next).await
+                }
+                Some(MiddlewareEntry::Sync(mw)) => {
+                    let next = Next {
+                        middlewares: self.middlewares,
+                        index: self.index + 1,
+                    };
+                    mw(runtime, cmd, next)
+                }
+                None => runtime.execute_command_internal_async(cmd).await,
+            }
+        })
+    }
+}
+
+/// Type alias for synchronous middleware functions intercepting command dispatch.
 pub type MiddlewareFn =
     dyn Fn(&mut Runtime, &Command, Next<'_>) -> DispatchResult + Send + Sync + 'static;
+
+/// Type alias for asynchronous middleware functions intercepting command dispatch.
+pub type AsyncMiddlewareFn = dyn for<'a> Fn(&'a mut Runtime, &'a Command, AsyncNext<'a>) -> BoxFuture<'a, DispatchResult>
+    + Send
+    + Sync
+    + 'static;
 
 /// Type alias for a runtime-level label extractor callback.
 pub type LabelExtractorFn = dyn Fn(&Command) -> Option<String> + Send + 'static;
@@ -51,9 +106,20 @@ pub type LabelExtractorFn = dyn Fn(&Command) -> Option<String> + Send + 'static;
 /// Default maximum call stack depth (guards against circular `#include`).
 pub const DEFAULT_MAX_CALL_DEPTH: usize = 64;
 
+enum EnvHandler {
+    Sync(Box<dyn CommandHandler>),
+    Async(Box<dyn AsyncCommandHandler>),
+}
+
 struct EnvSlot {
     id: u64,
-    handler: Option<Box<dyn CommandHandler>>,
+    handler: Option<EnvHandler>,
+    pending_start: bool,
+}
+
+enum FetchStep {
+    Command { ast: AstCommand, exec_pos: usize },
+    Finished,
 }
 
 /// Runtime for executing KoiLang scripts across one or multiple files/sources.
@@ -65,7 +131,7 @@ pub struct Runtime {
     next_env_id: u64,
 
     /// Middleware chain (executed in registration order).
-    middleware: Vec<Arc<MiddlewareFn>>,
+    middleware: Vec<MiddlewareEntry>,
 
     /// Parser configuration.
     parser_config: Option<ParserConfig>,
@@ -94,11 +160,20 @@ pub struct Runtime {
     /// Per-source script units (active units plus persistent cached units).
     units: HashMap<SourceId, ScriptUnit>,
 
-    /// Explicit execution frame stack driven by the trampoline loop.
+    /// Explicit execution frame stack driven by the trampoline / stepper.
     call_stack: Vec<CallFrame>,
 
     /// Session depth for lifecycle management (`@start` / `@end`).
     lifecycle_depth: usize,
+
+    /// Whether an active execution started via `start*` / `restore*` owns a lifecycle frame.
+    session_active: bool,
+
+    /// Whether execution is currently suspended at a `Yield` point.
+    suspended: bool,
+
+    /// Optional value sent back into the runtime via `resume_with`.
+    resume_value: Option<YieldValue>,
 }
 
 impl Runtime {
@@ -119,6 +194,9 @@ impl Runtime {
             units: HashMap::new(),
             call_stack: Vec::new(),
             lifecycle_depth: 0,
+            session_active: false,
+            suspended: false,
+            resume_value: None,
         }
     }
 
@@ -329,10 +407,40 @@ impl Runtime {
         DispatchResult::Return
     }
 
+    /// Suspend execution with an empty `()` payload, handing control back to the caller.
+    pub fn yield_now(&self) -> DispatchResult {
+        DispatchResult::Yield(YieldValue::empty())
+    }
+
+    /// Suspend execution with a typed `Send + 'static` payload, handing control back to the caller.
+    pub fn yield_value<T: Send + 'static>(&self, value: T) -> DispatchResult {
+        DispatchResult::Yield(YieldValue::new(value))
+    }
+
+    /// Store a resume value to be consumed by a subsequent handler via [`Runtime::take_resume_value`].
+    pub fn set_resume_value<T: Send + 'static>(&mut self, value: T) {
+        self.resume_value = Some(YieldValue::new(value));
+    }
+
+    /// Take the value passed via [`Runtime::resume_with`] or [`Runtime::set_resume_value`], if any.
+    pub fn take_resume_value(&mut self) -> Option<YieldValue> {
+        self.resume_value.take()
+    }
+
+    /// Return `true` if a script execution session is currently active (running or suspended).
+    pub fn is_running(&self) -> bool {
+        self.session_active || !self.call_stack.is_empty()
+    }
+
+    /// Return `true` if execution is currently suspended at a `Yield` point.
+    pub fn is_suspended(&self) -> bool {
+        self.suspended
+    }
+
     /// Scan forward in the current unit and jump to the first command matching `strategy`.
     pub fn scan_and_jump<F>(&self, strategy: F, offset: i32) -> DispatchResult
     where
-        F: FnMut(&Command, usize) -> bool + 'static,
+        F: FnMut(&Command, usize) -> bool + Send + 'static,
     {
         if !self.cache_enabled {
             return DispatchResult::Error(KoiError::cache_required("scan_and_jump"));
@@ -348,7 +456,7 @@ impl Runtime {
     /// Probe forward in the current unit to fill cache until `strategy` matches, without jumping.
     pub fn probe_until<F>(&self, strategy: F) -> DispatchResult
     where
-        F: FnMut(&Command, usize) -> bool + 'static,
+        F: FnMut(&Command, usize) -> bool + Send + 'static,
     {
         if !self.cache_enabled {
             return DispatchResult::Error(KoiError::cache_required("probe_until"));
@@ -396,11 +504,7 @@ impl Runtime {
         )
     }
 
-    /// Group multiple executions under a single `@start` / `@end` lifecycle session.
-    pub fn run_session<F, R>(&mut self, f: F) -> R
-    where
-        F: FnOnce(&mut Self) -> R,
-    {
+    fn begin_lifecycle(&mut self) {
         let is_outermost = self.lifecycle_depth == 0;
         self.lifecycle_depth += 1;
 
@@ -410,22 +514,101 @@ impl Runtime {
                 let _ = self.invoke_slot_by_id(id, "@start", &[], &HashMap::new());
             }
         }
+    }
 
-        let result = f(self);
-
+    fn end_lifecycle(&mut self) {
+        if self.lifecycle_depth == 0 {
+            return;
+        }
         self.lifecycle_depth -= 1;
 
-        if is_outermost {
+        if self.lifecycle_depth == 0 {
             let ids: Vec<u64> = self.env_stack.iter().rev().map(|s| s.id).collect();
             for id in ids {
                 let _ = self.invoke_slot_by_id(id, "@end", &[], &HashMap::new());
             }
         }
+    }
 
+    async fn begin_lifecycle_async(&mut self) {
+        let is_outermost = self.lifecycle_depth == 0;
+        self.lifecycle_depth += 1;
+
+        if is_outermost {
+            let ids: Vec<u64> = self.env_stack.iter().map(|s| s.id).collect();
+            for id in ids {
+                if let Some(slot) = self.env_stack.iter_mut().find(|s| s.id == id) {
+                    slot.pending_start = false;
+                }
+                let _ = self
+                    .invoke_slot_by_id_async(id, "@start", &[], &HashMap::new())
+                    .await;
+            }
+        }
+    }
+
+    async fn end_lifecycle_async(&mut self) {
+        if self.lifecycle_depth == 0 {
+            return;
+        }
+        self.lifecycle_depth -= 1;
+
+        if self.lifecycle_depth == 0 {
+            let ids: Vec<u64> = self.env_stack.iter().rev().map(|s| s.id).collect();
+            for id in ids {
+                let _ = self
+                    .invoke_slot_by_id_async(id, "@end", &[], &HashMap::new())
+                    .await;
+            }
+        }
+    }
+
+    async fn flush_pending_starts_async(&mut self) {
+        if self.lifecycle_depth == 0 {
+            return;
+        }
+        let pending_ids: Vec<u64> = self
+            .env_stack
+            .iter_mut()
+            .filter_map(|s| {
+                if s.pending_start {
+                    s.pending_start = false;
+                    Some(s.id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for id in pending_ids {
+            let _ = self
+                .invoke_slot_by_id_async(id, "@start", &[], &HashMap::new())
+                .await;
+        }
+    }
+
+    /// Group multiple synchronous executions under a single `@start` / `@end` lifecycle session.
+    pub fn run_session<F, R>(&mut self, f: F) -> R
+    where
+        F: FnOnce(&mut Self) -> R,
+    {
+        self.begin_lifecycle();
+        let result = f(self);
+        self.end_lifecycle();
         result
     }
 
-    /// Enter an environment (push to stack).
+    /// Group multiple asynchronous executions under a single `@start` / `@end` lifecycle session.
+    pub async fn run_session_async<F, R>(&mut self, f: F) -> R
+    where
+        F: for<'a> FnOnce(&'a mut Self) -> BoxFuture<'a, R>,
+    {
+        self.begin_lifecycle_async().await;
+        let result = f(self).await;
+        self.end_lifecycle_async().await;
+        result
+    }
+
+    /// Enter a synchronous environment (push to stack).
     ///
     /// Dispatches `@start` to the new environment if inside an active session.
     pub fn env_enter(&mut self, env: Box<dyn CommandHandler>) {
@@ -433,7 +616,8 @@ impl Runtime {
         self.next_env_id += 1;
         self.env_stack.push(EnvSlot {
             id,
-            handler: Some(env),
+            handler: Some(EnvHandler::Sync(env)),
+            pending_start: false,
         });
 
         if self.lifecycle_depth > 0 {
@@ -441,30 +625,98 @@ impl Runtime {
         }
     }
 
-    /// Exit the top environment (pop from stack).
+    /// Enter an asynchronous environment (push to stack).
     ///
-    /// Dispatches `@end` if inside an active session. Safe to call even from inside
-    /// a handler belonging to the environment being exited.
+    /// When called before starting a session, `@start` is awaited when the session begins.
+    /// When called inside an already active session, `@start` is queued and awaited automatically
+    /// before the next async command dispatch (or call [`Runtime::env_enter_live_async`] to await
+    /// `@start` immediately).
+    pub fn env_enter_async(&mut self, env: Box<dyn AsyncCommandHandler>) {
+        let id = self.next_env_id;
+        self.next_env_id += 1;
+        self.env_stack.push(EnvSlot {
+            id,
+            handler: Some(EnvHandler::Async(env)),
+            pending_start: self.lifecycle_depth > 0,
+        });
+    }
+
+    /// Enter an asynchronous environment and immediately await its `@start` hook if inside a session.
+    pub async fn env_enter_live_async(&mut self, env: Box<dyn AsyncCommandHandler>) {
+        let id = self.next_env_id;
+        self.next_env_id += 1;
+        self.env_stack.push(EnvSlot {
+            id,
+            handler: Some(EnvHandler::Async(env)),
+            pending_start: false,
+        });
+
+        if self.lifecycle_depth > 0 {
+            let _ = self
+                .invoke_slot_by_id_async(id, "@start", &[], &HashMap::new())
+                .await;
+        }
+    }
+
+    /// Exit the top environment (pop from stack) synchronously.
+    ///
+    /// Dispatches `@end` if inside an active session and the environment is synchronous.
+    /// For asynchronous environments inside an active session, prefer [`Runtime::env_exit_async`].
     pub fn env_exit(&mut self) {
         if let Some(slot) = self.env_stack.pop()
-            && let Some(mut env) = slot.handler
+            && let Some(EnvHandler::Sync(mut env)) = slot.handler
             && self.lifecycle_depth > 0
         {
             let _ = env.handle_command("@end", &[], &HashMap::new(), self);
         }
     }
 
-    /// Add middleware to the chain.
+    /// Exit the top environment (pop from stack) asynchronously, awaiting `@end` if inside a session.
+    pub async fn env_exit_async(&mut self) {
+        if let Some(slot) = self.env_stack.pop()
+            && let Some(handler) = slot.handler
+            && self.lifecycle_depth > 0
+        {
+            match handler {
+                EnvHandler::Sync(mut env) => {
+                    let _ = env.handle_command("@end", &[], &HashMap::new(), self);
+                }
+                EnvHandler::Async(mut env) => {
+                    let _ = env
+                        .handle_command_async("@end", &[], &HashMap::new(), self)
+                        .await;
+                }
+            }
+        }
+    }
+
+    /// Add synchronous middleware to the chain.
     ///
     /// Middlewares run in registration order around every dispatched command.
     pub fn add_middleware<F>(&mut self, middleware: F)
     where
         F: Fn(&mut Runtime, &Command, Next<'_>) -> DispatchResult + Send + Sync + 'static,
     {
-        self.middleware.push(Arc::new(middleware));
+        self.middleware
+            .push(MiddlewareEntry::Sync(Arc::new(middleware)));
     }
 
-    /// Safely take a handler out of its slot by `id`, invoke it with `&mut self`,
+    /// Add asynchronous middleware to the chain.
+    ///
+    /// Async middlewares run in registration order during `execute_async()` / `step_async()`
+    /// and can wrap both synchronous and asynchronous command handlers.
+    pub fn add_async_middleware<F>(&mut self, middleware: F)
+    where
+        F: for<'a> Fn(&'a mut Runtime, &'a Command, AsyncNext<'a>) -> BoxFuture<'a, DispatchResult>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.middleware
+            .push(MiddlewareEntry::Async(Arc::new(middleware)));
+    }
+
+    /// Safely take a handler out of its slot by `id`, invoke it synchronously with `&mut self`,
     /// and restore it afterward (or run `@end` if it was popped during execution).
     fn invoke_slot_by_id(
         &mut self,
@@ -474,16 +726,67 @@ impl Runtime {
         kwargs: &HashMap<String, CompositeValue>,
     ) -> Option<DispatchResult> {
         let idx = self.env_stack.iter().position(|s| s.id == id)?;
-        let mut env = self.env_stack[idx].handler.take()?;
+        match self.env_stack[idx].handler.as_ref()? {
+            EnvHandler::Async(async_env) => {
+                if name == "@start" || name == "@end" || !async_env.can_handle(name) {
+                    return Some(DispatchResult::Error(KoiError::command_not_found(name)));
+                }
+                return Some(DispatchResult::Error(KoiError::runtime(format!(
+                    "Async command '{}' cannot run in synchronous mode; use execute_async() / step_async()",
+                    name
+                ))));
+            }
+            EnvHandler::Sync(_) => {}
+        }
+
+        let Some(EnvHandler::Sync(mut env)) = self.env_stack[idx].handler.take() else {
+            return None;
+        };
         let res = env.handle_command(name, args, kwargs, self);
 
         if let Some(slot) = self.env_stack.iter_mut().find(|s| s.id == id) {
-            slot.handler = Some(env);
+            slot.handler = Some(EnvHandler::Sync(env));
         } else if self.lifecycle_depth > 0 && name != "@end" {
             let _ = env.handle_command("@end", &[], &HashMap::new(), self);
         }
 
         Some(res)
+    }
+
+    /// Safely take a handler (sync or async) out of its slot by `id`, invoke it asynchronously,
+    /// and restore it afterward (or await `@end` if it was popped during execution).
+    fn invoke_slot_by_id_async<'a>(
+        &'a mut self,
+        id: u64,
+        name: &'a str,
+        args: &'a [Value],
+        kwargs: &'a HashMap<String, CompositeValue>,
+    ) -> BoxFuture<'a, Option<DispatchResult>> {
+        Box::pin(async move {
+            let idx = self.env_stack.iter().position(|s| s.id == id)?;
+            let mut handler = self.env_stack[idx].handler.take()?;
+            let res = match &mut handler {
+                EnvHandler::Sync(env) => env.handle_command(name, args, kwargs, self),
+                EnvHandler::Async(env) => env.handle_command_async(name, args, kwargs, self).await,
+            };
+
+            if let Some(slot) = self.env_stack.iter_mut().find(|s| s.id == id) {
+                slot.handler = Some(handler);
+            } else if self.lifecycle_depth > 0 && name != "@end" {
+                match &mut handler {
+                    EnvHandler::Sync(env) => {
+                        let _ = env.handle_command("@end", &[], &HashMap::new(), self);
+                    }
+                    EnvHandler::Async(env) => {
+                        let _ = env
+                            .handle_command_async("@end", &[], &HashMap::new(), self)
+                            .await;
+                    }
+                }
+            }
+
+            Some(res)
+        })
     }
 
     fn alloc_anonymous_id(&mut self) -> SourceId {
@@ -579,7 +882,12 @@ impl Runtime {
         }
     }
 
-    fn resolve_entry_on_unit(&mut self, unit_id: &SourceId, entry: &EntryPoint) -> Result<usize> {
+    fn resolve_entry_on_unit(
+        &mut self,
+        unit_id: &SourceId,
+        entry: &EntryPoint,
+        allow_eof_pos: bool,
+    ) -> Result<usize> {
         match entry {
             EntryPoint::Start => Ok(0),
             EntryPoint::Position(pos) => {
@@ -587,12 +895,13 @@ impl Runtime {
                     return Err(KoiError::cache_required("jump to position"));
                 }
                 self.fill_unit_cache_to(unit_id, *pos)?;
-                let len = self
+                let (len, eof) = self
                     .units
                     .get(unit_id)
-                    .map(|u| u.commands.len())
-                    .unwrap_or(0);
-                if *pos >= len {
+                    .map(|u| (u.commands.len(), u.eof_reached))
+                    .unwrap_or((0, true));
+                let valid = *pos < len || (allow_eof_pos && eof && *pos == len);
+                if !valid {
                     return Err(KoiError::PositionOutOfBounds {
                         position: *pos,
                         len,
@@ -672,6 +981,7 @@ impl Runtime {
         &mut self,
         target: SourceTarget,
         entry: &EntryPoint,
+        allow_eof_pos: bool,
     ) -> Result<(SourceId, usize)> {
         match entry {
             EntryPoint::Start => {}
@@ -754,7 +1064,7 @@ impl Runtime {
             }
         };
 
-        match self.resolve_entry_on_unit(&unit_id, entry) {
+        match self.resolve_entry_on_unit(&unit_id, entry, allow_eof_pos) {
             Ok(pos) => Ok((unit_id, pos)),
             Err(err) => {
                 if newly_created {
@@ -765,7 +1075,7 @@ impl Runtime {
         }
     }
 
-    /// Execute a command directly against the environment stack (top to bottom).
+    /// Execute a command directly against the environment stack (top to bottom) synchronously.
     fn execute_command_internal(&mut self, cmd: &Command) -> DispatchResult {
         let name = cmd.name().to_string();
         let mut args = Vec::new();
@@ -811,6 +1121,62 @@ impl Runtime {
         DispatchResult::Error(KoiError::command_not_found(name))
     }
 
+    /// Execute a command directly against the environment stack (top to bottom) asynchronously.
+    fn execute_command_internal_async<'a>(
+        &'a mut self,
+        cmd: &'a Command,
+    ) -> BoxFuture<'a, DispatchResult> {
+        Box::pin(async move {
+            self.flush_pending_starts_async().await;
+
+            let name = cmd.name().to_string();
+            let mut args = Vec::new();
+            let mut kwargs = HashMap::new();
+            for param in cmd.params() {
+                match param {
+                    Parameter::Basic(v) => args.push(v.clone()),
+                    Parameter::Composite(k, v) => {
+                        kwargs.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+
+            let prev_cmd = self.current_command.replace(cmd.clone());
+            let ids: Vec<u64> = self.env_stack.iter().rev().map(|s| s.id).collect();
+            let mut final_result = None;
+
+            for id in ids {
+                match self
+                    .invoke_slot_by_id_async(id, &name, &args, &kwargs)
+                    .await
+                {
+                    Some(DispatchResult::Continue) => {
+                        final_result = Some(DispatchResult::Continue);
+                        break;
+                    }
+                    Some(DispatchResult::Error(KoiError::CommandNotFound { .. })) => continue,
+                    Some(other) => {
+                        final_result = Some(other);
+                        break;
+                    }
+                    None => continue,
+                }
+            }
+
+            self.current_command = prev_cmd;
+
+            if let Some(res) = final_result {
+                return res;
+            }
+
+            if name == "@annotation" {
+                return DispatchResult::Continue;
+            }
+
+            DispatchResult::Error(KoiError::command_not_found(name))
+        })
+    }
+
     fn dispatch(&mut self, cmd: &Command) -> DispatchResult {
         if self.middleware.is_empty() {
             return self.execute_command_internal(cmd);
@@ -821,6 +1187,21 @@ impl Runtime {
             index: 0,
         };
         next.run(self, cmd)
+    }
+
+    fn dispatch_async<'a>(&'a mut self, cmd: &'a Command) -> BoxFuture<'a, DispatchResult> {
+        Box::pin(async move {
+            self.flush_pending_starts_async().await;
+            if self.middleware.is_empty() {
+                return self.execute_command_internal_async(cmd).await;
+            }
+            let mws = self.middleware.clone();
+            let next = AsyncNext {
+                middlewares: &mws,
+                index: 0,
+            };
+            next.run(self, cmd).await
+        })
     }
 
     fn dispatch_args(
@@ -837,36 +1218,35 @@ impl Runtime {
         self.dispatch(&cmd)
     }
 
-    /// Execute a target source starting at `entry` via the single-level trampoline loop.
-    pub fn execute_target(&mut self, target: SourceTarget, entry: EntryPoint) -> Result<()> {
-        if !self.call_stack.is_empty() {
-            return Err(KoiError::runtime(
-                "Execution already in progress; use call() or jump() inside handlers",
-            ));
-        }
+    // --- Shared stepping & snapshot core ---
 
-        self.run_session(|rt| match rt.resolve_target_and_entry(target, &entry) {
-            Ok((unit_id, start_pos)) => {
-                rt.call_stack.push(CallFrame {
-                    unit_id,
-                    next_pos: start_pos,
-                    current_pos: None,
-                    current_location: None,
-                });
-                let loop_result = rt.trampoline_loop();
-                while let Some(frame) = rt.call_stack.pop() {
-                    rt.cleanup_unit_if_unused(&frame.unit_id);
-                }
-                rt.current_command = None;
-                rt.current_ast = None;
-                loop_result
-            }
-            Err(err) => Err(err),
-        })
+    fn clear_execution_state(&mut self) {
+        while let Some(frame) = self.call_stack.pop() {
+            self.cleanup_unit_if_unused(&frame.unit_id);
+        }
+        self.current_command = None;
+        self.current_ast = None;
+        self.suspended = false;
+        self.resume_value = None;
     }
 
-    /// Single-level trampoline execution loop driving `call_stack`.
-    fn trampoline_loop(&mut self) -> Result<()> {
+    fn finish_session(&mut self) {
+        self.clear_execution_state();
+        if self.session_active {
+            self.session_active = false;
+            self.end_lifecycle();
+        }
+    }
+
+    async fn finish_session_async(&mut self) {
+        self.clear_execution_state();
+        if self.session_active {
+            self.session_active = false;
+            self.end_lifecycle_async().await;
+        }
+    }
+
+    fn fetch_next_ast(&mut self) -> Result<FetchStep> {
         while let Some(frame) = self.call_stack.last() {
             let (unit_id, next_pos) = (frame.unit_id.clone(), frame.next_pos);
 
@@ -901,8 +1281,16 @@ impl Runtime {
                 }
             };
 
-            let (ast, exec_pos) = match fetch_result {
-                Ok(Some(pair)) => pair,
+            match fetch_result {
+                Ok(Some((ast, exec_pos))) => {
+                    if let Some(frame) = self.call_stack.last_mut() {
+                        frame.current_pos = Some(exec_pos);
+                        frame.next_pos = exec_pos + 1;
+                        frame.current_location = Some(ast.location.clone());
+                    }
+                    self.current_ast = Some(ast.clone());
+                    return Ok(FetchStep::Command { ast, exec_pos });
+                }
                 Ok(None) => {
                     if let Some(popped) = self.call_stack.pop() {
                         self.cleanup_unit_if_unused(&popped.unit_id);
@@ -910,50 +1298,37 @@ impl Runtime {
                     continue;
                 }
                 Err(e) => return Err(e.with_context(self.call_stack(), None)),
-            };
-
-            let cmd = ast.to_command();
-            if let Some(frame) = self.call_stack.last_mut() {
-                frame.current_pos = Some(exec_pos);
-                frame.next_pos = exec_pos + 1;
-                frame.current_location = Some(ast.location.clone());
             }
-            self.current_ast = Some(ast.clone());
+        }
 
-            let dispatch_res = self.dispatch(&cmd);
-            match dispatch_res {
-                DispatchResult::Continue => {}
-                DispatchResult::Jump { target, entry } => {
-                    let is_current = matches!(target, SourceTarget::Current);
-                    let (target_unit_id, target_pos) = self
-                        .resolve_target_and_entry(target, &entry)
-                        .map_err(|e| e.with_context(self.call_stack(), Some(&ast)))?;
-                    if is_current {
-                        if let Some(frame) = self.call_stack.last_mut() {
-                            frame.next_pos = target_pos;
-                        }
-                    } else {
-                        if let Some(old_frame) = self.call_stack.pop() {
-                            self.cleanup_unit_if_unused(&old_frame.unit_id);
-                        }
-                        self.call_stack.push(CallFrame {
-                            unit_id: target_unit_id,
-                            next_pos: target_pos,
-                            current_pos: None,
-                            current_location: None,
-                        });
+        Ok(FetchStep::Finished)
+    }
+
+    fn apply_dispatch_result(
+        &mut self,
+        dispatch_res: DispatchResult,
+        ast: &AstCommand,
+        exec_pos: usize,
+    ) -> Result<StepOutcome> {
+        match dispatch_res {
+            DispatchResult::Continue => Ok(StepOutcome::Stepped),
+            DispatchResult::Yield(val) => {
+                self.suspended = true;
+                Ok(StepOutcome::Yielded(val))
+            }
+            DispatchResult::Jump { target, entry } => {
+                let is_current = matches!(target, SourceTarget::Current);
+                let (target_unit_id, target_pos) = self
+                    .resolve_target_and_entry(target, &entry, false)
+                    .map_err(|e| e.with_context(self.call_stack(), Some(ast)))?;
+                if is_current {
+                    if let Some(frame) = self.call_stack.last_mut() {
+                        frame.next_pos = target_pos;
                     }
-                }
-                DispatchResult::Call { target, entry } => {
-                    if self.max_call_depth > 0 && self.call_stack.len() >= self.max_call_depth {
-                        return Err(KoiError::MaxCallDepthExceeded {
-                            limit: self.max_call_depth,
-                            stack: self.call_stack(),
-                        });
+                } else {
+                    if let Some(old_frame) = self.call_stack.pop() {
+                        self.cleanup_unit_if_unused(&old_frame.unit_id);
                     }
-                    let (target_unit_id, target_pos) = self
-                        .resolve_target_and_entry(target, &entry)
-                        .map_err(|e| e.with_context(self.call_stack(), Some(&ast)))?;
                     self.call_stack.push(CallFrame {
                         unit_id: target_unit_id,
                         next_pos: target_pos,
@@ -961,113 +1336,480 @@ impl Runtime {
                         current_location: None,
                     });
                 }
-                DispatchResult::Return => {
-                    if let Some(old_frame) = self.call_stack.pop() {
-                        self.cleanup_unit_if_unused(&old_frame.unit_id);
-                    }
-                }
-                DispatchResult::Probe {
-                    mut strategy,
-                    offset,
-                    jump,
-                } => {
-                    if !self.cache_enabled {
-                        return Err(KoiError::cache_required(if jump {
-                            "scan_and_jump"
-                        } else {
-                            "probe_until"
-                        })
-                        .with_context(self.call_stack(), Some(&ast)));
-                    }
-                    let current_unit_id = self
-                        .call_stack
-                        .last()
-                        .map(|f| f.unit_id.clone())
-                        .ok_or_else(|| KoiError::runtime("No active call frame for probe"))?;
-                    let matched = self
-                        .probe_unit(&current_unit_id, exec_pos + 1, &mut *strategy)
-                        .map_err(|e| e.with_context(self.call_stack(), Some(&ast)))?;
-                    match matched {
-                        Some(matched_pos) => {
-                            if jump {
-                                let raw_target = (matched_pos as i64)
-                                    .checked_add(offset as i64)
-                                    .ok_or_else(|| {
-                                        KoiError::runtime("Jump target position overflow")
-                                            .with_context(self.call_stack(), Some(&ast))
-                                    })?;
-                                if raw_target < 0 {
-                                    return Err(KoiError::runtime(format!(
-                                        "Jump target position {} cannot be negative",
-                                        raw_target
-                                    ))
-                                    .with_context(self.call_stack(), Some(&ast)));
-                                }
-                                let target_pos = raw_target as usize;
-                                self.fill_unit_cache_to(&current_unit_id, target_pos)
-                                    .map_err(|e| e.with_context(self.call_stack(), Some(&ast)))?;
-                                let (len, eof) = {
-                                    let u = self.units.get(&current_unit_id).ok_or_else(|| {
-                                        KoiError::runtime("Active script unit missing")
-                                            .with_context(self.call_stack(), Some(&ast))
-                                    })?;
-                                    (u.commands.len(), u.eof_reached)
-                                };
-                                let valid =
-                                    target_pos < len || (offset > 0 && eof && target_pos == len);
-                                if !valid {
-                                    return Err(KoiError::PositionOutOfBounds {
-                                        position: target_pos,
-                                        len,
-                                    }
-                                    .with_context(self.call_stack(), Some(&ast)));
-                                }
-                                if let Some(frame) = self.call_stack.last_mut() {
-                                    frame.next_pos = target_pos;
-                                }
-                            }
-                        }
-                        None => {
-                            if jump {
-                                return Err(KoiError::runtime(
-                                    "Jump target not found: end of input",
-                                )
-                                .with_context(self.call_stack(), Some(&ast)));
-                            }
-                        }
-                    }
-                }
-                DispatchResult::Error(e) => {
-                    return Err(e.with_context(self.call_stack(), Some(&ast)));
-                }
+                Ok(StepOutcome::Stepped)
             }
+            DispatchResult::Call { target, entry } => {
+                if self.max_call_depth > 0 && self.call_stack.len() >= self.max_call_depth {
+                    return Err(KoiError::MaxCallDepthExceeded {
+                        limit: self.max_call_depth,
+                        stack: self.call_stack(),
+                    });
+                }
+                let (target_unit_id, target_pos) = self
+                    .resolve_target_and_entry(target, &entry, false)
+                    .map_err(|e| e.with_context(self.call_stack(), Some(ast)))?;
+                self.call_stack.push(CallFrame {
+                    unit_id: target_unit_id,
+                    next_pos: target_pos,
+                    current_pos: None,
+                    current_location: None,
+                });
+                Ok(StepOutcome::Stepped)
+            }
+            DispatchResult::Return => {
+                if let Some(old_frame) = self.call_stack.pop() {
+                    self.cleanup_unit_if_unused(&old_frame.unit_id);
+                }
+                Ok(StepOutcome::Stepped)
+            }
+            DispatchResult::Probe {
+                mut strategy,
+                offset,
+                jump,
+            } => {
+                if !self.cache_enabled {
+                    return Err(KoiError::cache_required(if jump {
+                        "scan_and_jump"
+                    } else {
+                        "probe_until"
+                    })
+                    .with_context(self.call_stack(), Some(ast)));
+                }
+                let current_unit_id = self
+                    .call_stack
+                    .last()
+                    .map(|f| f.unit_id.clone())
+                    .ok_or_else(|| KoiError::runtime("No active call frame for probe"))?;
+                let matched = self
+                    .probe_unit(&current_unit_id, exec_pos + 1, &mut *strategy)
+                    .map_err(|e| e.with_context(self.call_stack(), Some(ast)))?;
+                match matched {
+                    Some(matched_pos) => {
+                        if jump {
+                            let raw_target = (matched_pos as i64)
+                                .checked_add(offset as i64)
+                                .ok_or_else(|| {
+                                    KoiError::runtime("Jump target position overflow")
+                                        .with_context(self.call_stack(), Some(ast))
+                                })?;
+                            if raw_target < 0 {
+                                return Err(KoiError::runtime(format!(
+                                    "Jump target position {} cannot be negative",
+                                    raw_target
+                                ))
+                                .with_context(self.call_stack(), Some(ast)));
+                            }
+                            let target_pos = raw_target as usize;
+                            self.fill_unit_cache_to(&current_unit_id, target_pos)
+                                .map_err(|e| e.with_context(self.call_stack(), Some(ast)))?;
+                            let (len, eof) = {
+                                let u = self.units.get(&current_unit_id).ok_or_else(|| {
+                                    KoiError::runtime("Active script unit missing")
+                                        .with_context(self.call_stack(), Some(ast))
+                                })?;
+                                (u.commands.len(), u.eof_reached)
+                            };
+                            let valid =
+                                target_pos < len || (offset > 0 && eof && target_pos == len);
+                            if !valid {
+                                return Err(KoiError::PositionOutOfBounds {
+                                    position: target_pos,
+                                    len,
+                                }
+                                .with_context(self.call_stack(), Some(ast)));
+                            }
+                            if let Some(frame) = self.call_stack.last_mut() {
+                                frame.next_pos = target_pos;
+                            }
+                        }
+                    }
+                    None => {
+                        if jump {
+                            return Err(KoiError::runtime("Jump target not found: end of input")
+                                .with_context(self.call_stack(), Some(ast)));
+                        }
+                    }
+                }
+                Ok(StepOutcome::Stepped)
+            }
+            DispatchResult::Error(e) => Err(e.with_context(self.call_stack(), Some(ast))),
+        }
+    }
+
+    // --- Stepping & Suspend/Resume API (Sync) ---
+
+    /// Start a steppable synchronous script execution for `target` at `entry`.
+    ///
+    /// Fires `@start` on registered environments. Advance execution with [`Runtime::step`],
+    /// [`Runtime::run_until_yield`], [`Runtime::resume`], or cancel with [`Runtime::abort`].
+    pub fn start_target(&mut self, target: SourceTarget, entry: EntryPoint) -> Result<()> {
+        if self.session_active || !self.call_stack.is_empty() {
+            return Err(KoiError::runtime(
+                "Execution already in progress; call abort() or use call()/jump() inside handlers",
+            ));
         }
 
+        let (unit_id, start_pos) = self.resolve_target_and_entry(target, &entry, false)?;
+        self.call_stack.push(CallFrame {
+            unit_id,
+            next_pos: start_pos,
+            current_pos: None,
+            current_location: None,
+        });
+        self.session_active = true;
+        self.suspended = false;
+        self.resume_value = None;
+        self.begin_lifecycle();
         Ok(())
     }
 
-    /// Execute a KoiLang script from a string.
+    /// Start a steppable synchronous execution from a script string.
+    pub fn start_str(&mut self, source: &str) -> Result<()> {
+        self.start_source(StringInputSource::new(source))
+    }
+
+    /// Start a steppable synchronous execution from any `Send + 'static` [`TextInputSource`].
+    pub fn start_source<S>(&mut self, source: S) -> Result<()>
+    where
+        S: TextInputSource + Send + 'static,
+    {
+        self.start_target(SourceTarget::direct(source), EntryPoint::Start)
+    }
+
+    /// Start a steppable synchronous execution from a file path via the configured [`SourceResolver`].
+    pub fn start_file<P>(&mut self, path: P) -> Result<()>
+    where
+        P: AsRef<Path>,
+    {
+        self.start_target(SourceTarget::from(path.as_ref()), EntryPoint::Start)
+    }
+
+    /// Advance an active script by a single command synchronously.
+    ///
+    /// Returns [`StepOutcome::Stepped`] after one command, [`StepOutcome::Yielded`] if a handler
+    /// yielded control, or [`StepOutcome::Finished`] when the call stack is exhausted (firing `@end`).
+    pub fn step(&mut self) -> Result<StepOutcome> {
+        if !self.session_active && self.call_stack.is_empty() {
+            return Ok(StepOutcome::Finished);
+        }
+
+        self.suspended = false;
+
+        let (ast, exec_pos) = match self.fetch_next_ast() {
+            Ok(FetchStep::Command { ast, exec_pos }) => (ast, exec_pos),
+            Ok(FetchStep::Finished) => {
+                self.finish_session();
+                return Ok(StepOutcome::Finished);
+            }
+            Err(err) => {
+                self.finish_session();
+                return Err(err);
+            }
+        };
+
+        let cmd = ast.to_command();
+        let dispatch_res = self.dispatch(&cmd);
+        match self.apply_dispatch_result(dispatch_res, &ast, exec_pos) {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                self.finish_session();
+                Err(err)
+            }
+        }
+    }
+
+    /// Run an active script synchronously until it yields or finishes.
+    pub fn run_until_yield(&mut self) -> Result<StepOutcome> {
+        loop {
+            match self.step()? {
+                StepOutcome::Stepped => continue,
+                outcome @ (StepOutcome::Yielded(_) | StepOutcome::Finished) => return Ok(outcome),
+            }
+        }
+    }
+
+    /// Resume a suspended execution synchronously until the next yield or finish.
+    pub fn resume(&mut self) -> Result<StepOutcome> {
+        self.run_until_yield()
+    }
+
+    /// Store `value` for the next handler (`take_resume_value()`) and resume synchronously.
+    pub fn resume_with<T: Send + 'static>(&mut self, value: T) -> Result<StepOutcome> {
+        self.resume_value = Some(YieldValue::new(value));
+        self.run_until_yield()
+    }
+
+    /// Cancel any active or suspended execution, cleaning up frames and firing `@end`.
+    pub fn abort(&mut self) {
+        self.finish_session();
+    }
+
+    // --- Stepping & Suspend/Resume API (Async) ---
+
+    /// Start a steppable asynchronous script execution for `target` at `entry`.
+    pub async fn start_target_async(
+        &mut self,
+        target: SourceTarget,
+        entry: EntryPoint,
+    ) -> Result<()> {
+        if self.session_active || !self.call_stack.is_empty() {
+            return Err(KoiError::runtime(
+                "Execution already in progress; call abort_async() or use call()/jump() inside handlers",
+            ));
+        }
+
+        let (unit_id, start_pos) = self.resolve_target_and_entry(target, &entry, false)?;
+        self.call_stack.push(CallFrame {
+            unit_id,
+            next_pos: start_pos,
+            current_pos: None,
+            current_location: None,
+        });
+        self.session_active = true;
+        self.suspended = false;
+        self.resume_value = None;
+        self.begin_lifecycle_async().await;
+        Ok(())
+    }
+
+    /// Start a steppable asynchronous execution from a script string.
+    pub async fn start_str_async(&mut self, source: &str) -> Result<()> {
+        self.start_source_async(StringInputSource::new(source))
+            .await
+    }
+
+    /// Start a steppable asynchronous execution from any `Send + 'static` [`TextInputSource`].
+    pub async fn start_source_async<S>(&mut self, source: S) -> Result<()>
+    where
+        S: TextInputSource + Send + 'static,
+    {
+        self.start_target_async(SourceTarget::direct(source), EntryPoint::Start)
+            .await
+    }
+
+    /// Start a steppable asynchronous execution from a file path via the configured [`SourceResolver`].
+    pub async fn start_file_async<P>(&mut self, path: P) -> Result<()>
+    where
+        P: AsRef<Path>,
+    {
+        self.start_target_async(SourceTarget::from(path.as_ref()), EntryPoint::Start)
+            .await
+    }
+
+    /// Advance an active script by a single command asynchronously.
+    ///
+    /// Seamlessly dispatches both synchronous [`CommandHandler`] and asynchronous
+    /// [`AsyncCommandHandler`] environments as well as async middlewares.
+    pub async fn step_async(&mut self) -> Result<StepOutcome> {
+        if !self.session_active && self.call_stack.is_empty() {
+            return Ok(StepOutcome::Finished);
+        }
+
+        self.suspended = false;
+        self.flush_pending_starts_async().await;
+
+        let (ast, exec_pos) = match self.fetch_next_ast() {
+            Ok(FetchStep::Command { ast, exec_pos }) => (ast, exec_pos),
+            Ok(FetchStep::Finished) => {
+                self.finish_session_async().await;
+                return Ok(StepOutcome::Finished);
+            }
+            Err(err) => {
+                self.finish_session_async().await;
+                return Err(err);
+            }
+        };
+
+        let cmd = ast.to_command();
+        let dispatch_res = self.dispatch_async(&cmd).await;
+        match self.apply_dispatch_result(dispatch_res, &ast, exec_pos) {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                self.finish_session_async().await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Run an active script asynchronously until it yields or finishes.
+    pub async fn run_until_yield_async(&mut self) -> Result<StepOutcome> {
+        loop {
+            match self.step_async().await? {
+                StepOutcome::Stepped => continue,
+                outcome @ (StepOutcome::Yielded(_) | StepOutcome::Finished) => return Ok(outcome),
+            }
+        }
+    }
+
+    /// Resume a suspended execution asynchronously until the next yield or finish.
+    pub async fn resume_async(&mut self) -> Result<StepOutcome> {
+        self.run_until_yield_async().await
+    }
+
+    /// Store `value` for the next handler (`take_resume_value()`) and resume asynchronously.
+    pub async fn resume_with_async<T: Send + 'static>(&mut self, value: T) -> Result<StepOutcome> {
+        self.resume_value = Some(YieldValue::new(value));
+        self.run_until_yield_async().await
+    }
+
+    /// Cancel any active or suspended execution asynchronously, cleaning up frames and awaiting `@end`.
+    pub async fn abort_async(&mut self) {
+        self.finish_session_async().await;
+    }
+
+    // --- Snapshot & Restore API ---
+
+    fn snapshot_inner(&self, include_current: bool) -> Result<ExecutionSnapshot> {
+        let mut frames = Vec::with_capacity(self.call_stack.len());
+        let last_idx = self.call_stack.len().saturating_sub(1);
+
+        for (idx, frame) in self.call_stack.iter().enumerate() {
+            let unit = self
+                .units
+                .get(&frame.unit_id)
+                .ok_or_else(|| KoiError::runtime("Active script unit missing during snapshot"))?;
+            let logical_id = unit.resolved_id.as_ref().unwrap_or(&unit.id);
+            let Some(source_str) = logical_id.as_str() else {
+                return Err(KoiError::runtime(format!(
+                    "Cannot snapshot execution containing anonymous source '{}'",
+                    unit.display_name
+                )));
+            };
+            let next_pos = if include_current && idx == last_idx {
+                frame.current_pos.unwrap_or(frame.next_pos)
+            } else {
+                frame.next_pos
+            };
+            frames.push(FrameSnapshot {
+                source_id: source_str.to_string(),
+                next_pos,
+            });
+        }
+
+        Ok(ExecutionSnapshot { frames })
+    }
+
+    /// Capture a serializable snapshot of the current call stack positioned at the next command to run.
+    ///
+    /// Suitable for saving right after a `Yield` or inside a `#save` handler so restoring continues
+    /// at the command following the save point.
+    pub fn snapshot(&self) -> Result<ExecutionSnapshot> {
+        self.snapshot_inner(false)
+    }
+
+    /// Capture a serializable snapshot positioned at the top frame's currently executing command.
+    ///
+    /// Useful for visual novels or interactive dialogues where loading a save should re-display
+    /// the current line/prompt.
+    pub fn snapshot_at_current(&self) -> Result<ExecutionSnapshot> {
+        self.snapshot_inner(true)
+    }
+
+    fn prepare_restore_frames(&mut self, snapshot: &ExecutionSnapshot) -> Result<Vec<CallFrame>> {
+        if self.session_active || !self.call_stack.is_empty() {
+            return Err(KoiError::runtime(
+                "Execution already in progress; call abort() before restoring a snapshot",
+            ));
+        }
+
+        let mut restored: Vec<CallFrame> = Vec::with_capacity(snapshot.frames.len());
+        for frame_snap in &snapshot.frames {
+            let entry = if frame_snap.next_pos == 0 {
+                EntryPoint::Start
+            } else {
+                EntryPoint::Position(frame_snap.next_pos)
+            };
+            let (unit_id, pos) = match self.resolve_target_and_entry(
+                SourceTarget::Path(frame_snap.source_id.clone()),
+                &entry,
+                true,
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    for f in &restored {
+                        self.cleanup_unit_if_unused(&f.unit_id);
+                    }
+                    return Err(err);
+                }
+            };
+            restored.push(CallFrame {
+                unit_id,
+                next_pos: pos,
+                current_pos: None,
+                current_location: None,
+            });
+        }
+
+        Ok(restored)
+    }
+
+    /// Restore execution state from a previously captured [`ExecutionSnapshot`] for synchronous stepping.
+    pub fn restore(&mut self, snapshot: &ExecutionSnapshot) -> Result<()> {
+        let frames = self.prepare_restore_frames(snapshot)?;
+        if frames.is_empty() {
+            return Ok(());
+        }
+        self.call_stack = frames;
+        self.session_active = true;
+        self.suspended = false;
+        self.resume_value = None;
+        self.begin_lifecycle();
+        Ok(())
+    }
+
+    /// Restore execution state from a previously captured [`ExecutionSnapshot`] for asynchronous stepping.
+    pub async fn restore_async(&mut self, snapshot: &ExecutionSnapshot) -> Result<()> {
+        let frames = self.prepare_restore_frames(snapshot)?;
+        if frames.is_empty() {
+            return Ok(());
+        }
+        self.call_stack = frames;
+        self.session_active = true;
+        self.suspended = false;
+        self.resume_value = None;
+        self.begin_lifecycle_async().await;
+        Ok(())
+    }
+
+    // --- Convenience blocking / full-run execution API ---
+
+    /// Execute a target source starting at `entry` synchronously until completion.
+    pub fn execute_target(&mut self, target: SourceTarget, entry: EntryPoint) -> Result<()> {
+        self.start_target(target, entry)?;
+        match self.run_until_yield()? {
+            StepOutcome::Finished => Ok(()),
+            StepOutcome::Yielded(_) => {
+                self.abort();
+                Err(KoiError::runtime(
+                    "Script yielded during execute(); use start()/step()/run_until_yield() instead",
+                ))
+            }
+            StepOutcome::Stepped => unreachable!(),
+        }
+    }
+
+    /// Execute a KoiLang script from a string synchronously.
     pub fn execute_str(&mut self, source: &str) -> Result<()> {
         self.execute_source(StringInputSource::new(source))
     }
 
-    /// Execute a KoiLang script from any `'static` [`TextInputSource`].
+    /// Execute a KoiLang script from any `Send + 'static` [`TextInputSource`] synchronously.
     pub fn execute_source<S>(&mut self, source: S) -> Result<()>
     where
-        S: TextInputSource + 'static,
+        S: TextInputSource + Send + 'static,
     {
         self.execute_target(SourceTarget::direct(source), EntryPoint::Start)
     }
 
-    /// Execute a KoiLang script from any `'static` [`TextInputSource`].
+    /// Execute a KoiLang script from any `Send + 'static` [`TextInputSource`] synchronously.
     pub fn execute<S>(&mut self, source: S) -> Result<()>
     where
-        S: TextInputSource + 'static,
+        S: TextInputSource + Send + 'static,
     {
         self.execute_source(source)
     }
 
-    /// Execute a KoiLang script from a file path via the configured [`SourceResolver`].
+    /// Execute a KoiLang script from a file path via the configured [`SourceResolver`] synchronously.
     pub fn execute_file<P>(&mut self, path: P) -> Result<()>
     where
         P: AsRef<Path>,
@@ -1075,16 +1817,70 @@ impl Runtime {
         self.execute_target(SourceTarget::from(path.as_ref()), EntryPoint::Start)
     }
 
+    /// Execute a target source starting at `entry` asynchronously until completion.
+    pub async fn execute_target_async(
+        &mut self,
+        target: SourceTarget,
+        entry: EntryPoint,
+    ) -> Result<()> {
+        self.start_target_async(target, entry).await?;
+        match self.run_until_yield_async().await? {
+            StepOutcome::Finished => Ok(()),
+            StepOutcome::Yielded(_) => {
+                self.abort_async().await;
+                Err(KoiError::runtime(
+                    "Script yielded during execute_async(); use start_async()/step_async()/run_until_yield_async() instead",
+                ))
+            }
+            StepOutcome::Stepped => unreachable!(),
+        }
+    }
+
+    /// Execute a KoiLang script from a string asynchronously.
+    pub async fn execute_str_async(&mut self, source: &str) -> Result<()> {
+        self.execute_source_async(StringInputSource::new(source))
+            .await
+    }
+
+    /// Execute a KoiLang script from any `Send + 'static` [`TextInputSource`] asynchronously.
+    pub async fn execute_source_async<S>(&mut self, source: S) -> Result<()>
+    where
+        S: TextInputSource + Send + 'static,
+    {
+        self.execute_target_async(SourceTarget::direct(source), EntryPoint::Start)
+            .await
+    }
+
+    /// Execute a KoiLang script from any `Send + 'static` [`TextInputSource`] asynchronously.
+    pub async fn execute_async<S>(&mut self, source: S) -> Result<()>
+    where
+        S: TextInputSource + Send + 'static,
+    {
+        self.execute_source_async(source).await
+    }
+
+    /// Execute a KoiLang script from a file path via the configured [`SourceResolver`] asynchronously.
+    pub async fn execute_file_async<P>(&mut self, path: P) -> Result<()>
+    where
+        P: AsRef<Path>,
+    {
+        self.execute_target_async(SourceTarget::from(path.as_ref()), EntryPoint::Start)
+            .await
+    }
+
     /// Return the number of environments currently on the environment stack.
     pub fn env_len(&self) -> usize {
         self.env_stack.len()
     }
 
-    /// Return a read-only snapshot of non-borrowed environments on the stack.
+    /// Return a read-only snapshot of non-borrowed synchronous environments on the stack.
     pub fn env_stack(&self) -> Vec<&dyn CommandHandler> {
         self.env_stack
             .iter()
-            .filter_map(|s| s.handler.as_deref())
+            .filter_map(|s| match s.handler.as_ref() {
+                Some(EnvHandler::Sync(h)) => Some(h.as_ref()),
+                _ => None,
+            })
             .collect()
     }
 
@@ -1098,7 +1894,7 @@ impl Runtime {
         self.current_ast.as_ref()
     }
 
-    /// Execute a command programmatically through the runtime's middleware and dispatch chain.
+    /// Execute a command programmatically through the runtime's synchronous middleware and dispatch chain.
     pub fn execute_command(
         &mut self,
         name: &str,
@@ -1108,9 +1904,29 @@ impl Runtime {
         self.dispatch_args(name, args, kwargs)
     }
 
-    /// Execute a pre-constructed `Command` object through the runtime's middleware and dispatch chain.
+    /// Execute a command programmatically through the runtime's asynchronous middleware and dispatch chain.
+    pub async fn execute_command_async(
+        &mut self,
+        name: &str,
+        args: &[Value],
+        kwargs: &HashMap<String, CompositeValue>,
+    ) -> DispatchResult {
+        let mut params: Vec<Parameter> = args.iter().cloned().map(Parameter::from).collect();
+        for (k, v) in kwargs {
+            params.push(Parameter::Composite(k.clone(), v.clone()));
+        }
+        let cmd = Command::new(name, params);
+        self.dispatch_async(&cmd).await
+    }
+
+    /// Execute a pre-constructed `Command` object through the runtime's synchronous middleware and dispatch chain.
     pub fn execute_command_obj(&mut self, cmd: &Command) -> DispatchResult {
         self.dispatch(cmd)
+    }
+
+    /// Execute a pre-constructed `Command` object through the runtime's asynchronous middleware and dispatch chain.
+    pub async fn execute_command_obj_async(&mut self, cmd: &Command) -> DispatchResult {
+        self.dispatch_async(cmd).await
     }
 
     /// Execute a command directly on a specific environment by stack index.

@@ -606,18 +606,24 @@ fn emit_call_expr(
     method_ident: &syn::Ident,
     arg_expressions: &[proc_macro2::TokenStream],
     return_kind: HandlerReturnKind,
+    is_async_fn: bool,
     koi: &proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
+    let await_suffix = if is_async_fn {
+        quote!(.await)
+    } else {
+        quote!()
+    };
     match return_kind {
         HandlerReturnKind::Unit => quote! {
-            self.#method_ident(#(#arg_expressions),*);
+            self.#method_ident(#(#arg_expressions),*)#await_suffix;
             #koi::DispatchResult::Continue
         },
         HandlerReturnKind::DispatchResult => quote! {
-            self.#method_ident(#(#arg_expressions),*)
+            self.#method_ident(#(#arg_expressions),*)#await_suffix
         },
         HandlerReturnKind::Result => quote! {
-            match self.#method_ident(#(#arg_expressions),*) {
+            match self.#method_ident(#(#arg_expressions),*)#await_suffix {
                 Ok(()) => #koi::DispatchResult::Continue,
                 Err(e) => #koi::DispatchResult::Error(e.into()),
             }
@@ -658,14 +664,48 @@ pub fn command(attr: TokenStream, item: TokenStream) -> TokenStream {
     TokenStream::from(expanded)
 }
 
-/// Attribute macro for generating a `CommandHandler` implementation from an `impl` block.
+/// Attribute macro for generating a `CommandHandler` or `AsyncCommandHandler` implementation
+/// from an `impl` block.
+///
+/// - If all `#[command]` methods are synchronous `fn` (and no `async` attribute is passed),
+///   generates `impl CommandHandler for T`.
+/// - If any `#[command]` method is `async fn`, or `#[command_handler(async)]` is specified,
+///   generates `impl AsyncCommandHandler for T` (mixing `fn` and `async fn` commands freely).
 #[proc_macro_attribute]
-pub fn command_handler(_attr: TokenStream, item: TokenStream) -> TokenStream {
+pub fn command_handler(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let mut force_async = false;
+    if !attr.is_empty() {
+        let attr_ts = proc_macro2::TokenStream::from(attr);
+        let parsed = syn::parse2::<syn::Token![async]>(attr_ts);
+        match parsed {
+            Ok(_) => force_async = true,
+            Err(_) => {
+                return syn::Error::new(
+                    Span::call_site(),
+                    "unsupported #[command_handler] argument; expected `#[command_handler]` or `#[command_handler(async)]`",
+                )
+                .to_compile_error()
+                .into();
+            }
+        }
+    }
+
     let mut input_impl = parse_macro_input!(item as ItemImpl);
     let self_ty = input_impl.self_ty.clone();
     let koi = koilang_crate();
 
+    let mut has_async_cmd = force_async;
+    for item in &input_impl.items {
+        if let ImplItem::Fn(method) = item
+            && has_command_attr(&method.attrs)
+            && method.sig.asyncness.is_some()
+        {
+            has_async_cmd = true;
+        }
+    }
+
     let mut match_arms = Vec::new();
+    let mut handled_names: Vec<String> = Vec::new();
     let mut fallback_arm: Option<proc_macro2::TokenStream> = None;
 
     for item in &mut input_impl.items {
@@ -677,6 +717,7 @@ pub fn command_handler(_attr: TokenStream, item: TokenStream) -> TokenStream {
         }
 
         let method_name = method.sig.ident.to_string();
+        let is_async_fn = method.sig.asyncness.is_some();
         let options = match parse_command_options(&method.attrs, &method_name) {
             Ok(opts) => opts,
             Err(e) => return e.to_compile_error().into(),
@@ -735,7 +776,13 @@ pub fn command_handler(_attr: TokenStream, item: TokenStream) -> TokenStream {
             } else {
                 quote!()
             };
-            let call_expr = emit_call_expr(&method_ident, &arg_expressions, return_kind, &koi);
+            let call_expr = emit_call_expr(
+                &method_ident,
+                &arg_expressions,
+                return_kind,
+                is_async_fn,
+                &koi,
+            );
             fallback_arm = Some(quote! {
                 _ => {
                     #cmd_setup
@@ -746,6 +793,7 @@ pub fn command_handler(_attr: TokenStream, item: TokenStream) -> TokenStream {
         }
 
         let cmd_name_lit = options.name;
+        handled_names.push(cmd_name_lit.clone());
         let mut arg_extractions = Vec::new();
         let mut arg_expressions = Vec::new();
         let mut pos_idx: usize = 0;
@@ -817,7 +865,13 @@ pub fn command_handler(_attr: TokenStream, item: TokenStream) -> TokenStream {
             quote!()
         };
 
-        let call_expr = emit_call_expr(&method_ident, &arg_expressions, return_kind, &koi);
+        let call_expr = emit_call_expr(
+            &method_ident,
+            &arg_expressions,
+            return_kind,
+            is_async_fn,
+            &koi,
+        );
 
         match_arms.push(quote! {
             #cmd_name_lit => {
@@ -829,29 +883,73 @@ pub fn command_handler(_attr: TokenStream, item: TokenStream) -> TokenStream {
         });
     }
 
+    let has_fallback = fallback_arm.is_some();
     let default_arm = fallback_arm.unwrap_or_else(|| {
         quote! {
             _ => #koi::DispatchResult::Error(#koi::KoiError::command_not_found(name)),
         }
     });
 
-    let expanded = quote! {
-        #input_impl
+    let trait_impl = if has_async_cmd {
+        let can_handle_method = if has_fallback {
+            quote!()
+        } else if handled_names.is_empty() {
+            quote! {
+                fn can_handle(&self, _name: &str) -> bool {
+                    false
+                }
+            }
+        } else {
+            quote! {
+                fn can_handle(&self, name: &str) -> bool {
+                    matches!(name, #(#handled_names)|*)
+                }
+            }
+        };
 
-        impl #koi::CommandHandler for #self_ty {
-            fn handle_command(
-                &mut self,
-                name: &str,
-                args: &[#koi::Value],
-                kwargs: &::std::collections::HashMap<String, #koi::CompositeValue>,
-                runtime: &mut #koi::Runtime,
-            ) -> #koi::DispatchResult {
-                match name {
-                    #(#match_arms)*
-                    #default_arm
+        quote! {
+            impl #koi::AsyncCommandHandler for #self_ty {
+                fn handle_command_async<'a>(
+                    &'a mut self,
+                    name: &'a str,
+                    args: &'a [#koi::Value],
+                    kwargs: &'a ::std::collections::HashMap<String, #koi::CompositeValue>,
+                    runtime: &'a mut #koi::Runtime,
+                ) -> #koi::BoxFuture<'a, #koi::DispatchResult> {
+                    ::std::boxed::Box::pin(async move {
+                        match name {
+                            #(#match_arms)*
+                            #default_arm
+                        }
+                    })
+                }
+
+                #can_handle_method
+            }
+        }
+    } else {
+        quote! {
+            impl #koi::CommandHandler for #self_ty {
+                fn handle_command(
+                    &mut self,
+                    name: &str,
+                    args: &[#koi::Value],
+                    kwargs: &::std::collections::HashMap<String, #koi::CompositeValue>,
+                    runtime: &mut #koi::Runtime,
+                ) -> #koi::DispatchResult {
+                    match name {
+                        #(#match_arms)*
+                        #default_arm
+                    }
                 }
             }
         }
+    };
+
+    let expanded = quote! {
+        #input_impl
+
+        #trait_impl
     };
 
     TokenStream::from(expanded)

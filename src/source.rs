@@ -45,23 +45,26 @@ pub enum SourceTarget {
     /// Direct input source bypassing [`SourceResolver`].
     Direct {
         /// Underlying text input source.
-        source: Box<dyn TextInputSource>,
+        source: Box<dyn TextInputSource + Send>,
         /// Optional display name for diagnostics.
         name: Option<String>,
     },
 }
 
 impl SourceTarget {
-    /// Wrap any `'static` [`TextInputSource`] as a direct target.
-    pub fn direct<S: TextInputSource + 'static>(source: S) -> Self {
+    /// Wrap any `Send + 'static` [`TextInputSource`] as a direct target.
+    pub fn direct<S: TextInputSource + Send + 'static>(source: S) -> Self {
         Self::Direct {
             source: Box::new(source),
             name: None,
         }
     }
 
-    /// Wrap any `'static` [`TextInputSource`] with an explicit display name.
-    pub fn direct_named<S: TextInputSource + 'static>(source: S, name: impl Into<String>) -> Self {
+    /// Wrap any `Send + 'static` [`TextInputSource`] with an explicit display name.
+    pub fn direct_named<S: TextInputSource + Send + 'static>(
+        source: S,
+        name: impl Into<String>,
+    ) -> Self {
         Self::Direct {
             source: Box::new(source),
             name: Some(name.into()),
@@ -134,13 +137,31 @@ impl fmt::Display for CallFrameInfo {
     }
 }
 
+/// Serializable snapshot of a single execution frame on the script call stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FrameSnapshot {
+    /// Canonical source identifier (must be resolvable via [`SourceResolver`]).
+    pub source_id: String,
+    /// Command index where execution will resume.
+    pub next_pos: usize,
+}
+
+/// Lightweight, serializable snapshot of an active script call stack for save/load resumption.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ExecutionSnapshot {
+    /// Ordered call frames from outermost (index 0) to innermost (top of stack).
+    pub frames: Vec<FrameSnapshot>,
+}
+
 /// Pluggable two-step source resolver.
 pub trait SourceResolver: Send + 'static {
     /// Resolve `target` relative to `current` into a canonical [`SourceId`].
     fn resolve_id(&self, target: &str, current: Option<&SourceId>) -> Result<SourceId>;
 
     /// Open a [`TextInputSource`] for the given resolved [`SourceId`].
-    fn open(&self, id: &SourceId) -> Result<Box<dyn TextInputSource>>;
+    fn open(&self, id: &SourceId) -> Result<Box<dyn TextInputSource + Send>>;
 }
 
 /// Default local filesystem resolver supporting relative paths.
@@ -195,7 +216,7 @@ impl SourceResolver for FileSourceResolver {
         Ok(SourceId::Named(normalized.to_string_lossy().into_owned()))
     }
 
-    fn open(&self, id: &SourceId) -> Result<Box<dyn TextInputSource>> {
+    fn open(&self, id: &SourceId) -> Result<Box<dyn TextInputSource + Send>> {
         let path = id.as_str().ok_or_else(|| {
             KoiError::runtime(format!(
                 "FileSourceResolver cannot open anonymous source {}",
@@ -212,7 +233,7 @@ pub(crate) struct ScriptUnit {
     pub id: SourceId,
     pub resolved_id: Option<SourceId>,
     pub display_name: String,
-    pub parser: Option<Parser<Box<dyn TextInputSource>>>,
+    pub parser: Option<Parser<Box<dyn TextInputSource + Send>>>,
     pub commands: Vec<AstCommand>,
     pub labels: HashMap<String, usize>,
     pub labels_scanned_up_to: usize,

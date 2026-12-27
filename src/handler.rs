@@ -58,8 +58,13 @@ use crate::error::DispatchResult;
 use crate::runtime::Runtime;
 use koicore::command::{CompositeValue, Value};
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 
-/// Trait for types that can handle KoiLang commands.
+/// Runtime-agnostic boxed `Send` future type used by async handlers and async middlewares.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Trait for types that can handle KoiLang commands synchronously.
 ///
 /// This trait is the core abstraction for environments that can process
 /// KoiLang commands. All commands (regular, lifecycle hooks, text content,
@@ -73,6 +78,34 @@ pub trait CommandHandler: Send + 'static {
         kwargs: &HashMap<String, CompositeValue>,
         runtime: &mut Runtime,
     ) -> DispatchResult;
+}
+
+/// Trait for types that handle KoiLang commands asynchronously.
+///
+/// Completely runtime-agnostic: works with any async executor (`tokio`, `async-std`,
+/// `smol`, `futures::executor`, or custom polling loops) via [`BoxFuture`].
+///
+/// Can be implemented manually or generated automatically by `#[command_handler]`
+/// whenever an `impl` block contains `async fn` `#[command]` methods (or is marked
+/// `#[command_handler(async)]`).
+pub trait AsyncCommandHandler: Send + 'static {
+    /// Handle a command asynchronously with given positional and named/composite parameters.
+    fn handle_command_async<'a>(
+        &'a mut self,
+        name: &'a str,
+        args: &'a [Value],
+        kwargs: &'a HashMap<String, CompositeValue>,
+        runtime: &'a mut Runtime,
+    ) -> BoxFuture<'a, DispatchResult>;
+
+    /// Fast-path check indicating whether this handler may handle `name`.
+    ///
+    /// Defaults to `true`. Macro-generated handlers without a `fallback` command override
+    /// this with an exact match so synchronous execution can cleanly skip unrelated async
+    /// environments on the stack.
+    fn can_handle(&self, _name: &str) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

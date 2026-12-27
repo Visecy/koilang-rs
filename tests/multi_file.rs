@@ -209,7 +209,7 @@ impl SourceResolver for CountingMemoryResolver {
         Ok(SourceId::Named(target.to_string()))
     }
 
-    fn open(&self, id: &SourceId) -> Result<Box<dyn TextInputSource>> {
+    fn open(&self, id: &SourceId) -> Result<Box<dyn TextInputSource + Send>> {
         let key = id
             .as_str()
             .ok_or_else(|| KoiError::source_resolve(id.to_string(), "anonymous id"))?;
